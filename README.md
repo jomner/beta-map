@@ -147,6 +147,9 @@ An optional `profiles.json` file next to `players.json` gives players a skin fac
 {"Steve": {"skin": "https://textures.minecraft.net/texture/...", "colour": "#ff8800"}}
 ```
 
+Without one, each face comes from [mc-heads.net](https://mc-heads.net) by the player's name: the skin of the Mojang
+account with that name, or Steve or Alex if there's none.
+
 ### Server plugins
 
 - **Betrock++:** `extras/livemap.lua` writes `players.json` and `playtime.json`. It needs the bpa_lua addon (the
