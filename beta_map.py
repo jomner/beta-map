@@ -763,6 +763,10 @@ def main():
                          'and the page has no turn buttons)')
     a = ap.parse_args()
     if a.views != 4 and a.no_drawer: sys.exit('--views needs beta-map-draw (the Python drawing always does all four)')
+    # Draw at the lowest CPU priority (the drawer and worker processes inherit it): on a small computer that also
+    # runs the game server, the server comes first and the map is drawn in the spare time. Costs nothing when idle.
+    try: os.nice(19)
+    except (AttributeError, OSError): pass      # (Windows has no nice)
     build(a)
 
 

@@ -67,6 +67,10 @@ If a run fails or you stop it, the website stays as it was.
 On a very slow computer, use `--views 1`. The drawer then draws one direction instead of four: a quarter of the work
 and of the disk space. The page then has no turn buttons.
 
+beta-map draws at the lowest CPU priority, so on a computer that also runs your server, the server always comes first
+and the map is drawn in the time left over. A draw still shows as busy (near 100% of a core) while it runs; that's
+time nothing else wanted.
+
 ### Options
 
 | Option | What it does |
