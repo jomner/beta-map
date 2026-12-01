@@ -1,7 +1,8 @@
 # beta-map
 
 beta-map makes an isometric web map of a Minecraft Beta world. Every block is drawn as a 4-pixel cube, and you can
-turn the map to see it from all four directions.
+turn the map to see it from all four directions. A button switches to a top-down view, north up (the minimap's
+pictures, so it costs nothing extra to draw).
 
 ![The map](screenshot.png)
 

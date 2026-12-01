@@ -292,7 +292,10 @@
   <div class="row" role="group" aria-label="World">
     <button data-world="overworld">Overworld</button><button data-world="nether">Nether</button>
   </div>
-  <div class="row">
+  <div class="row" role="group" aria-label="View">
+    <button data-top="0" title="The world in 3D">3D</button><button data-top="1" title="The world from straight above, north up">Top-down</button>
+  </div>
+  <div class="row" id="turns">
     <button id="left" class="turn" title="Turn left" aria-label="Turn left"></button><span id="facing" title="The direction the view faces"></span><button id="right" class="turn" title="Turn right" aria-label="Turn right"></button>
   </div>
 </div>
@@ -334,7 +337,7 @@
   // on the end of each address and browsers don't show old ones); older map.json: tiles/<id>
   const TILES = m.tiles || 'tiles/' + m.id, V = m.tiles ? '?v=' + encodeURIComponent(m.id) : '';
   // drawn in one direction only (beta_map.py --views 1): no turn buttons
-  if (!m.layers.iso1) document.getElementById('left').parentElement.hidden = true;
+  const oneView = !m.layers.iso1;
   if (m.title) document.getElementById('name').textContent = document.title = m.title;
   // "Visitors" (bottom right): players who have ever joined, six digits, the leading zeros dimmed
   function counter(n) {
@@ -378,12 +381,15 @@
   // from the south-east: block (x', z') at height y is a 4 px cube at screen x = 2(x' - z'), y = (x' + z') - 2y.
   // Heights come from the height tiles (red = top block's height, green = there's a column), so positions are exact.
   // Minimap: the same world top-down, north up, 1 px per block.
+  // Top-down view (the button under the worlds): the minimap's pictures as the main view; the same size of block is
+  // 2 zoom levels further in (1 px per block at zoom 0, against a 4 px wide cube).
   const WORLDS = {
     overworld: { iso: 'iso', mini: 'flat', height: 'height', ground: 66 },
     nether:    { iso: 'nether-iso', mini: 'nether', height: 'nether-height', ground: 45 },
   };
   const FACING = ['NW', 'SW', 'SE', 'NE'];
-  let world = null, rot = 0;
+  let world = null, rot = 0, top = false;
+  const TOP_ZOOM = 2;
   const turn = (x, z, k) => { for (let i = 0; i < k; i++) [x, z] = [-z, x]; return [x, z]; };
   const unturn = (x, z, k) => { for (let i = 0; i < k; i++) [x, z] = [z, -x]; return [x, z]; };
 
@@ -422,10 +428,12 @@
 
   // ---- block <-> map position
   function toLL(x, z, y) {                              // the top of block (x, y, z)
+    if (top) return flatLL(x + .5, z + .5);
     const [a, b] = turn(x + .5, z + .5, rot);
     return L.latLng(-((a + b) - 2 * y), 2 * (a - b) + 2);
   }
   function guess(p, y) {                                // map position -> (x, z), if the ground there is at y
+    if (top) return [p.lng, -p.lat];
     const s = -p.lat + 2 * y, dd = (p.lng - 2) / 2;
     return unturn((s + dd) / 2, (s - dd) / 2, rot);
   }
@@ -465,7 +473,7 @@
   function drawTorches() {
     if (torchLayer) { torchLayer.remove(); torchLayer = null; }
     const name = WORLDS[world].iso + rot + '-torches', info = m.layers[name];
-    if (!prefs.torches || !info || !info.list) return;
+    if (!prefs.torches || !info || !info.list || top) return;
     torchLayer = new TorchLayer(TILES + '/' + name + '/{z}/{x}_{y}.png' + V, { tileSize: m.tile,
       minZoom: 0, maxZoom: 3, minNativeZoom: 0, maxNativeZoom: 0, noWrap: true, errorTileUrl: NONE, keepBuffer: 4,
       have: new Set(info.list) }).addTo(map);
@@ -497,17 +505,20 @@
   let last = null, soon = 0;
   const coords = document.getElementById('coords');
 
-  async function show(w, x, z, zoom, k) {
+  async function show(w, x, z, zoom, k, t = top) {
     if (!WORLDS[w] || !m.layers[WORLDS[w].iso + '0']) w = 'overworld';
     const newWorld = w !== world;
     if (newWorld) miniY = null;
-    world = w; rot = ((k % 4) + 4) % 4;
+    world = w; rot = ((k % 4) + 4) % 4; top = !!t && !!m.layers[WORLDS[w].mini];
     document.documentElement.style.setProperty('--void', w === 'nether' ? '#330808' : '#c0d8ff');   // the game's fog
     if (!m.layers[WORLDS[w].iso + rot]) rot = 0;             // drawn with fewer directions (--views)
     x = Math.floor(x); z = Math.floor(z);
     const y = await heightNow(x, z);
     if (main) main.remove();
-    main = layerOf(WORLDS[w].iso + rot, { minZoom: m.minZoom, maxZoom: 3 }).addTo(map);
+    const maxZoom = top ? 4 : 3;                       // (top-down: 16 px per block; one colour each, so closer shows nothing)
+    // (not setMaxZoom: from further in, that starts a zoom of its own, which lands after setView below and moves it)
+    if (map.options.maxZoom !== maxZoom) { map.options.maxZoom = maxZoom; map.fire('zoomlevelschange'); }
+    main = layerOf(top ? WORLDS[w].mini : WORLDS[w].iso + rot, { minZoom: m.minZoom, maxZoom }).addTo(map);
     drawTorches();
     if (newWorld || !small) { if (small) small.remove(); small = layerOf(WORLDS[w].mini, { minZoom: m.minZoom - MINI_OUT, maxZoom: 2 }).addTo(mini); }
     map.setView(toLL(x, z, y), zoom, { animate: false });   // a jump: the center is right at once
@@ -525,12 +536,15 @@
       mk.on('click', () => {                            // click the name or the dot: glide there, a step closer (at least zoom 1)
         unwatch();
         target = [p.x, p.z]; targetLL = toLL(p.x, p.z, p.y ?? WORLDS[w].ground);
-        map.flyTo(targetLL, Math.max(1, Math.min(3, map.getZoom() + 1)), { duration: 0.8 });
+        map.flyTo(targetLL, Math.max(top ? 1 + TOP_ZOOM : 1, Math.min(map.getMaxZoom(), map.getZoom() + 1)), { duration: 0.8 });
         map.once('moveend', () => { targetLL = map.getCenter(); });
       });
     }
     document.querySelectorAll('[data-world]').forEach(b => b.setAttribute('aria-pressed', b.dataset.world === w));
     document.getElementById('facing').textContent = FACING[rot];
+    document.getElementById('turns').hidden = top || oneView;
+    document.querySelectorAll('[data-top]').forEach(b => b.setAttribute('aria-pressed', b.dataset.top === (top ? '1' : '0')));
+    if (prefs.top !== top) { prefs.top = top; savePrefs(); }
     drawLive(true);
     follow(); save();
   }
@@ -546,6 +560,7 @@
   let profiles = {}, profilesAt = 0, zooming = false, liveOff = false;   // liveOff: players.json old or unreachable
   const GLIDE = 2000;
   function toLLf(xf, zf, feet) {
+    if (top) return flatLL(xf, zf);
     const [a, b] = turn(xf, zf, rot);
     return L.latLng(-((a + b) - 2 * (feet - 1)), 2 * (a - b) + 2);
   }
@@ -916,7 +931,7 @@
     miniY = miniY == null ? y : miniY + (y - miniY) * 0.3;
     const [cx, cz] = guess(c, miniY);
     const pts = [b.getNorthWest(), b.getNorthEast(), b.getSouthEast(), b.getSouthWest()].map(p => flatLL(...guess(p, miniY)));
-    mini.setView(flatLL(cx, cz), Math.min(2, map.getZoom() - 3), { animate: false });
+    mini.setView(flatLL(cx, cz), Math.min(2, map.getZoom() - 3 - (top ? TOP_ZOOM : 0)), { animate: false });
     if (outline) outline.setLatLngs(pts);
     else outline = L.polygon(pts, { color: '#fff', weight: 1.5, fill: false, interactive: false }).addTo(mini);
   }
@@ -933,7 +948,7 @@
   function save() {
     if (watching) { history.replaceState(null, '', '#follow=' + encodeURIComponent(watching)); return; }   // a link that follows them
     const c = world && center(true);
-    if (c) history.replaceState(null, '', '#' + [world, ...c, map.getZoom(), rot].join('/'));
+    if (c) history.replaceState(null, '', '#' + [world, ...c, map.getZoom(), top ? 'top' : rot].join('/'));
   }
   function fromHash() {
     let h = location.hash.slice(1).split('/');
@@ -941,7 +956,8 @@
     if (h.length < 4 || h.slice(1, 4).some(v => v === '' || isNaN(+v))) return null;
     let [w, x, z, zoom, k] = [h[0], +h[1], +h[2], +h[3], +(h[4] || 0)];
     if (w === 'flat' || w === 'iso') { if (w === 'flat') zoom -= 2; w = 'overworld'; }   // links from before
-    return WORLDS[w] ? [w, x, z, zoom, isNaN(k) ? 0 : k] : null;
+    const t = h[4] === 'top';                                           // the top-down view: ".../top"
+    return WORLDS[w] ? [w, x, z, zoom, isNaN(k) ? 0 : k, t] : null;
   }
 
   document.querySelectorAll('[data-world]').forEach(btn => btn.onclick = () => {
@@ -955,10 +971,16 @@
   // view k + 1 turns the picture clockwise on screen (east moves from lower right to lower left)
   document.getElementById('left').onclick = () => show(world, ...center(), map.getZoom(), rot + 3);
   document.getElementById('right').onclick = () => show(world, ...center(), map.getZoom(), rot + 1);
+  // 3D / top-down: the same spot and the same size of block
+  document.querySelectorAll('[data-top]').forEach(btn => btn.onclick = () => {
+    const t = btn.dataset.top === '1';
+    if (t === top) return;
+    show(world, ...center(), map.getZoom() + (t ? TOP_ZOOM : -TOP_ZOOM), rot, t);
+  });
 
   const followHash = () => { const f = /^#follow=(.+)$/.exec(location.hash); try { return f && decodeURIComponent(f[1]); } catch (e) { return null; } };
   const h = fromHash(), sp = m.spawn || [0, 0], fh = followHash();   // read before show() rewrites the address
-  if (h) await show(...h); else await show('overworld', sp[0], sp[1], 0, 0);
+  if (h) await show(...h); else await show('overworld', sp[0], sp[1], prefs.top ? TOP_ZOOM : 0, 0, !!prefs.top);
   if (fh) { showCard(fh); wantFollow = fh; history.replaceState(null, '', '#follow=' + encodeURIComponent(fh)); }
   map.on('move', follow);
   map.on('moveend', () => { if (!watching) save(); });
@@ -967,7 +989,7 @@
     const f = followHash();
     if (f) { if (!watching || watching.toLowerCase() !== f.toLowerCase()) { showCard(f); wantFollow = f; drawPanel(); } return; }
     const g = fromHash(), c = world && center(true);
-    if (g && !(g[0] === world && g[4] === rot && c && g[1] === c[0] && g[2] === c[1] && g[3] === map.getZoom())) show(...g);
+    if (g && !(g[0] === world && g[4] === rot && g[5] === top && c &&g[1] === c[0] && g[2] === c[1] && g[3] === map.getZoom())) show(...g);
   });
   function showCoords(ll) {
     const p = pick(ll);
