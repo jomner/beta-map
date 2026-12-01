@@ -552,13 +552,18 @@
     const k = Math.min(1, (t - e.t0) / GLIDE);
     return e.from.map((v, i) => v + (e.to[i] - v) * k);
   }
-  function styleOf(name, el) {                          // face and colour, once profiles.json knows them
+  // a player's skin: profiles.json's, else the one Mojang has for the name, from mc-heads.net (Steve or Alex if none)
+  function skinOf(name) {
+    const pr = profiles[name] || {};
+    return /^https:\/\/textures\.minecraft\.net\/texture\/[0-9a-f]+$/i.test(pr.skin || '') ? pr.skin
+      : 'https://mc-heads.net/skin/' + encodeURIComponent(name);
+  }
+  function styleOf(name, el) {                          // face, and colour once profiles.json knows it
     const pr = profiles[name] || {};
     const col = /^#[0-9a-f]{6}$/i.test(pr.colour || '') ? pr.colour : null;
-    const skin = /^https:\/\/textures\.minecraft\.net\/texture\/[0-9a-f]+$/i.test(pr.skin || '') ? pr.skin : null;
     if (col) el.style.setProperty('--c', col);
     const face = el.querySelector('b');
-    if (face) face.style.backgroundImage = skin ? 'url("' + skin + '")' : 'none';
+    if (face) face.style.backgroundImage = 'url("' + skinOf(name) + '")';
   }
   const U = () => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--u')) || 2;   // px per pixel
   function tipTo(e, x, y, z) {
@@ -740,12 +745,11 @@
     const c = map.getCenter();
     if (Math.abs(c.lat - ll.lat) + Math.abs(c.lng - ll.lng) > 0.01) map.setView(ll, map.getZoom(), { animate: false });
   }
-  function styled(el, name) {                            // face and colour from profiles.json, if it has them
+  function styled(el, name) {                            // face, and colour from profiles.json if it has one
     const pr = profiles[name] || {};
     if (/^#[0-9a-f]{6}$/i.test(pr.colour || '')) el.style.setProperty('--c', pr.colour); else el.style.removeProperty('--c');
     const face = el.querySelector('.face');
-    const skin = /^https:\/\/textures\.minecraft\.net\/texture\/[0-9a-f]+$/i.test(pr.skin || '') ? pr.skin : null;
-    if (face) face.style.backgroundImage = skin ? 'url("' + skin + '")' : 'none';
+    if (face) face.style.backgroundImage = 'url("' + skinOf(name) + '")';
   }
   function drawPanel() {
     if (!m.live) return;
