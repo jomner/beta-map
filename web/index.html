@@ -292,9 +292,6 @@
   <div class="row" role="group" aria-label="World">
     <button data-world="overworld">Overworld</button><button data-world="nether">Nether</button>
   </div>
-  <div class="row" role="group" aria-label="View">
-    <button data-top="0" title="The world in 3D">3D</button><button data-top="1" title="The world from straight above, north up">Top-down</button>
-  </div>
   <div class="row" id="turns">
     <button id="left" class="turn" title="Turn left" aria-label="Turn left"></button><span id="facing" title="The direction the view faces"></span><button id="right" class="turn" title="Turn right" aria-label="Turn right"></button>
   </div>
@@ -381,7 +378,7 @@
   // from the south-east: block (x', z') at height y is a 4 px cube at screen x = 2(x' - z'), y = (x' + z') - 2y.
   // Heights come from the height tiles (red = top block's height, green = there's a column), so positions are exact.
   // Minimap: the same world top-down, north up, 1 px per block.
-  // Top-down view (the button under the worlds): the minimap's pictures as the main view; the same size of block is
+  // Top-down view (the 2D / 3D button under the zoom buttons): the minimap's pictures as the main view; the same size of block is
   // 2 zoom levels further in (1 px per block at zoom 0, against a 4 px wide cube).
   const WORLDS = {
     overworld: { iso: 'iso', mini: 'flat', height: 'height', ground: 66 },
@@ -457,6 +454,9 @@
   const mini = L.map('mini', { crs: L.CRS.Simple, minZoom: m.minZoom - MINI_OUT, maxZoom: 2, zoomControl: false, attributionControl: false,
     dragging: false, scrollWheelZoom: false, doubleClickZoom: false, boxZoom: false, keyboard: false, touchZoom: false });
   let main = null, small = null, outline = null, marks = L.layerGroup().addTo(map);
+  // the 2D / 3D switch: a third button under + and -, says what it switches to
+  const viewBtn = L.DomUtil.create('a', 'view', map.zoomControl.getContainer());
+  viewBtn.href = '#'; viewBtn.setAttribute('role', 'button'); L.DomEvent.disableClickPropagation(viewBtn);
 
   // ---- settings (remembered in this browser only)
   const NONE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';   // see-through
@@ -543,7 +543,10 @@
     document.querySelectorAll('[data-world]').forEach(b => b.setAttribute('aria-pressed', b.dataset.world === w));
     document.getElementById('facing').textContent = FACING[rot];
     document.getElementById('turns').hidden = top || oneView;
-    document.querySelectorAll('[data-top]').forEach(b => b.setAttribute('aria-pressed', b.dataset.top === (top ? '1' : '0')));
+    viewBtn.style.display = m.layers[WORLDS[w].mini] ? '' : 'none';
+    viewBtn.textContent = top ? '3D' : '2D';
+    viewBtn.title = top ? 'Back to 3D' : 'Top-down view, north up';
+    viewBtn.setAttribute('aria-label', viewBtn.title);
     if (prefs.top !== top) { prefs.top = top; savePrefs(); }
     drawLive(true);
     follow(); save();
@@ -972,11 +975,7 @@
   document.getElementById('left').onclick = () => show(world, ...center(), map.getZoom(), rot + 3);
   document.getElementById('right').onclick = () => show(world, ...center(), map.getZoom(), rot + 1);
   // 3D / top-down: the same spot and the same size of block
-  document.querySelectorAll('[data-top]').forEach(btn => btn.onclick = () => {
-    const t = btn.dataset.top === '1';
-    if (t === top) return;
-    show(world, ...center(), map.getZoom() + (t ? TOP_ZOOM : -TOP_ZOOM), rot, t);
-  });
+  viewBtn.onclick = e => { e.preventDefault(); show(world, ...center(), map.getZoom() + (top ? -TOP_ZOOM : TOP_ZOOM), rot, !top); };
 
   const followHash = () => { const f = /^#follow=(.+)$/.exec(location.hash); try { return f && decodeURIComponent(f[1]); } catch (e) { return null; } };
   const h = fromHash(), sp = m.spawn || [0, 0], fh = followHash();   // read before show() rewrites the address
