@@ -124,6 +124,7 @@
             margin-left: calc(-5 * var(--u)); border: var(--u) solid #000; background-color: var(--c, #7cff6b);
             background-repeat: no-repeat; background-size: calc(64 * var(--u)) auto;
             background-position: calc(-8 * var(--u)) calc(-8 * var(--u)); image-rendering: pixelated; }
+  .live b.nohat::after, .face.nohat::after { display: none; }
   .live b::after { content: ""; position: absolute; inset: 0; background: inherit; background-color: transparent;
                    background-position: calc(-40 * var(--u)) calc(-8 * var(--u)); }       /* the hat layer of the skin */
   .minidot { background: var(--c, #7cff6b); border: var(--u) solid #000; }
@@ -552,22 +553,38 @@
     const k = Math.min(1, (t - e.t0) / GLIDE);
     return e.from.map((v, i) => v + (e.to[i] - v) * k);
   }
-  // a player's skin as a CSS background: profiles.json's, else the one Mojang has for the name, from mc-heads.net, over
-  // Mojang's Steve (which shows when that fails: mc-heads sends its own Steve for unknown names as text/html, so
-  // browsers won't load it)
+  // A player's face: profiles.json's skin, else the one Mojang has for the name, from mc-heads.net, over Mojang's Steve
+  // (which shows when that fails: mc-heads sends its own Steve for unknown names as text/html, so browsers won't load
+  // it). The hat layer is left off when it has no see-through pixel, as the game does: old skins often fill it black.
   const STEVE = 'https://textures.minecraft.net/texture/31f477eb1a7beee631c2ca64d06f8f68fa93a3386d04452ab27f43acdf1b60cb';
-  function skinOf(name) {
+  const solidHat = {};                                  // skin URL -> promise of true when its hat layer is solid
+  function setFace(face, name) {
     const pr = profiles[name] || {};
     const skin = /^https:\/\/textures\.minecraft\.net\/texture\/[0-9a-f]+$/i.test(pr.skin || '') ? pr.skin
       : 'https://mc-heads.net/skin/' + encodeURIComponent(name);
-    return 'url("' + skin + '"), url("' + STEVE + '")';
+    face.style.backgroundImage = 'url("' + skin + '"), url("' + STEVE + '")';
+    face.dataset.skin = skin;
+    solidHat[skin] = solidHat[skin] || new Promise(done => {
+      const img = new Image(); img.crossOrigin = 'anonymous';
+      img.onerror = () => done(false);
+      img.onload = () => {
+        try {
+          const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+          const g = c.getContext('2d'); g.drawImage(img, 0, 0);
+          const s = img.width / 64, a = g.getImageData(40 * s, 8 * s, 8 * s, 8 * s).data;
+          done(a.every((v, i) => i % 4 !== 3 || v === 255));
+        } catch (e) { done(false); }
+      };
+      img.src = skin;
+    });
+    solidHat[skin].then(solid => { if (face.dataset.skin === skin) face.classList.toggle('nohat', solid); });
   }
   function styleOf(name, el) {                          // face, and colour once profiles.json knows it
     const pr = profiles[name] || {};
     const col = /^#[0-9a-f]{6}$/i.test(pr.colour || '') ? pr.colour : null;
     if (col) el.style.setProperty('--c', col);
     const face = el.querySelector('b');
-    if (face) face.style.backgroundImage = skinOf(name);
+    if (face) setFace(face, name);
   }
   const U = () => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--u')) || 2;   // px per pixel
   function tipTo(e, x, y, z) {
@@ -753,7 +770,7 @@
     const pr = profiles[name] || {};
     if (/^#[0-9a-f]{6}$/i.test(pr.colour || '')) el.style.setProperty('--c', pr.colour); else el.style.removeProperty('--c');
     const face = el.querySelector('.face');
-    if (face) face.style.backgroundImage = skinOf(name);
+    if (face) setFace(face, name);
   }
   function drawPanel() {
     if (!m.live) return;
