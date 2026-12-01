@@ -81,7 +81,7 @@
     border-color: var(--down-lo) var(--down-hi) var(--down-hi) var(--down-lo) !important; }
   .row button.turn { flex: 0 0 calc(20 * var(--u)); padding: calc(3 * var(--u)) 0 calc(4 * var(--u)); }
   .row button.turn:active, .row button.turn[aria-pressed] { padding: calc(4 * var(--u)) 0 calc(3 * var(--u)); }
-  .turn svg { width: calc(10 * var(--u)); height: calc(10 * var(--u)); display: block; margin: 0 auto;
+  .turn svg, .leaflet-bar a.view svg { width: calc(10 * var(--u)); height: calc(10 * var(--u)); display: block; margin: 0 auto;
               shape-rendering: crispEdges; filter: drop-shadow(var(--u) var(--u) 0 var(--shadow)); }
   #right svg { transform: scaleX(-1); filter: drop-shadow(calc(-1 * var(--u)) var(--u) 0 var(--shadow)); }
   #settings .row span { flex: 1; justify-items: start; padding-left: calc(4 * var(--u)); color: var(--text);
@@ -454,7 +454,7 @@
   const mini = L.map('mini', { crs: L.CRS.Simple, minZoom: m.minZoom - MINI_OUT, maxZoom: 2, zoomControl: false, attributionControl: false,
     dragging: false, scrollWheelZoom: false, doubleClickZoom: false, boxZoom: false, keyboard: false, touchZoom: false });
   let main = null, small = null, outline = null, marks = L.layerGroup().addTo(map);
-  // the 2D / 3D switch: a third button under + and -, says what it switches to
+  // the 2D / 3D switch: a third button under + and -, its icon shows what it switches to
   const viewBtn = L.DomUtil.create('a', 'view', map.zoomControl.getContainer());
   viewBtn.href = '#'; viewBtn.setAttribute('role', 'button'); L.DomEvent.disableClickPropagation(viewBtn);
 
@@ -498,8 +498,14 @@
   // turn buttons: a blocky round arrow (10 x 10 pixels) to match the font; the right one is the same, mirrored
   const ARROW = [[4,2],[5,2],[6,2],[7,3],[8,4],[8,5],[8,6],[8,7],[7,8],[6,9],[5,9],[4,9],[3,9],[2,8],[1,7],[1,6],[1,5],
                  [2,2],[3,2],[3,1],[4,0],[3,3],[4,4]];
-  const arrowSvg = '<svg viewBox="0 0 10 10" aria-hidden="true">' +
-    ARROW.map(([x, y]) => '<rect x="' + x + '" y="' + y + '" width="1" height="1" fill="currentColor"/>').join('') + '</svg>';
+  const pixels = spots => '<svg viewBox="0 0 10 10" aria-hidden="true">' +
+    spots.map(([x, y]) => '<rect x="' + x + '" y="' + y + '" width="1" height="1" fill="currentColor"/>').join('') + '</svg>';
+  const arrowSvg = pixels(ARROW);
+  // the 2D / 3D button: blocks seen from above (a 3 x 3 grid) switches to top-down, a cube switches back to 3D
+  const rows = r => r.flatMap((xs, y) => xs.map(x => [x, y]));
+  const GRID = rows([...Array(10)].map((_, y) => y % 3 === 0 ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] : [0, 3, 6, 9]));
+  const CUBE = rows([[4, 5], [2, 3, 6, 7], [0, 1, 8, 9], [0, 2, 3, 6, 7, 9], [0, 4, 5, 9], [0, 4, 5, 9], [0, 4, 5, 9],
+                     [0, 1, 4, 5, 8, 9], [2, 3, 4, 5, 6, 7], [4, 5]]);
   document.querySelectorAll('.turn').forEach(b => b.innerHTML = arrowSvg);
   let target = null, targetLL = null;                   // where show() put the view, until the heights are in
   let last = null, soon = 0;
@@ -543,8 +549,8 @@
     document.querySelectorAll('[data-world]').forEach(b => b.setAttribute('aria-pressed', b.dataset.world === w));
     document.getElementById('facing').textContent = FACING[rot];
     document.getElementById('turns').hidden = top || oneView;
-    viewBtn.style.display = m.layers[WORLDS[w].mini] ? '' : 'none';
-    viewBtn.textContent = top ? '3D' : '2D';
+    viewBtn.style.setProperty('display', m.layers[WORLDS[w].mini] ? '' : 'none', m.layers[WORLDS[w].mini] ? '' : 'important');
+    viewBtn.innerHTML = pixels(top ? CUBE : GRID);
     viewBtn.title = top ? 'Back to 3D' : 'Top-down view, north up';
     viewBtn.setAttribute('aria-label', viewBtn.title);
     if (prefs.top !== top) { prefs.top = top; savePrefs(); }
