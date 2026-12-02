@@ -870,7 +870,7 @@
     }
     // lifetime totals: live while they're online (players.json), else from the player list (playtime.json, 5-min old)
     const t = p || q || {};
-    if (isFinite(t.walked)) rows.push(['Walked', t.walked.toLocaleString() + ' blocks']);
+    if (isFinite(t.walked)) rows.push(['Traveled', t.walked.toLocaleString() + ' blocks']);
     if (isFinite(t.mined)) rows.push(['Mined', t.mined.toLocaleString()]);
     if (isFinite(t.placed)) rows.push(['Placed', t.placed.toLocaleString()]);
     if (q && q.first) rows.push(['First joined', joinedOn(q.first)]);
