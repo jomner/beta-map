@@ -248,16 +248,6 @@
   #coords:hover { background: var(--btn-hover); }
   #coords:focus-visible { outline: var(--u) solid #f2c94c; outline-offset: var(--u); }
   #coords.copied { color: #ffff55; text-shadow: var(--u) var(--u) 0 #3f3f15; }   /* the game's yellow */
-  /* touch screens have no mouse to point with: a cross marks the middle of the screen, and the coordinates box says
-     the block under it. One white plus with one dark outline around the whole shape (not around each bar, which
-     cut through the middle), on whole pixels so it stays sharp. */
-  #cross { position: absolute; left: 50%; top: 50%; left: round(down, 50%, 1px); top: round(down, 50%, 1px);
-           z-index: 500; pointer-events: none; width: 16px; height: 16px; margin: -8px 0 0 -8px; display: none;
-           background: linear-gradient(#fff, #fff) center / 2px 100% no-repeat,
-                       linear-gradient(#fff, #fff) center / 100% 2px no-repeat;
-           filter: drop-shadow(1px 0 0 rgba(0,0,0,.7)) drop-shadow(-1px 0 0 rgba(0,0,0,.7))
-                   drop-shadow(0 1px 0 rgba(0,0,0,.7)) drop-shadow(0 -1px 0 rgba(0,0,0,.7)); }
-  @media (hover: none) { #cross { display: block; } }
   /* finger-sized targets on touch screens and small ones; the text stays the same size */
   @media (hover: none), (max-width: 600px) {
     #pl-head { padding: 7px 0; }
@@ -285,7 +275,6 @@
 </head>
 <body>
 <div id="map"></div>
-<div id="cross" aria-hidden="true"></div>
 <div id="title" class="panel"><h1 id="name">Beta map</h1><p id="asof">Loading…</p><p id="next" hidden></p></div>
 <div id="side" class="panel">
   <div id="well"><div id="mini" title="Click to go there"></div></div>
@@ -1012,7 +1001,7 @@
   coords.onclick = copyCoords;
   coords.onkeydown = ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); copyCoords(); } };
   map.on('mousemove', e => { last = e.latlng; showCoords(e.latlng); });
-  // Touch screens: the block under the cross in the middle of the screen. Everywhere: filled in from the start (it
+  // Touch screens (no mouse to point with): the block in the middle of the screen. Everywhere: filled in from the start (it
   // said "x –, z –" until the mouse moved).
   if (matchMedia('(hover: none)').matches) map.on('move', () => { last = map.getCenter(); showCoords(last); });
   last = map.getCenter(); showCoords(last);
