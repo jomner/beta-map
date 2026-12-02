@@ -604,15 +604,13 @@ def build(a):
         tiles_dir, tiles_url = os.path.join(tiles_root, 'c'), 'tiles/c'
         print('  drawing with %s' % drawer, flush=True)
         try:
-            r = subprocess.run([drawer, world, os.path.join(cache, 'c'), tiles_dir, '--png-level', str(a.png_level),
-                                '--views', str(a.views)])
+            r = subprocess.run([drawer, world, os.path.join(cache, 'c'), tiles_dir, '--png-level', str(a.png_level)])
         except OSError as e:                           # built for another machine, not executable, ...
             sys.exit("%s can't run here (%s). Build it again on this machine (see the README), or draw in Python "
                      "with --no-drawer." % (drawer, e.strerror or e))
         if r.returncode: sys.exit('%s failed (exit code %d); the site still has the last map' % (drawer, r.returncode))
         layers = json.load(open(os.path.join(cache, 'c', 'summary.json')))['layers']
     else:
-        if a.views != 4: sys.exit('--views needs beta-map-draw built next to beta_map.py (see the README)')
         tiles_dir, tiles_url = os.path.join(tiles_root, day), 'tiles/' + day
         shutil.rmtree(tiles_dir, ignore_errors=True); os.makedirs(tiles_dir)
         layers = draw_python(a, world, regs, cache, tiles_dir)
@@ -758,11 +756,7 @@ def main():
     ap.add_argument('--no-drawer', action='store_true', help='draw in Python even if beta-map-draw is built')
     ap.add_argument('--png-level', type=int, default=1, metavar='0-9',
                     help='with beta-map-draw: PNG compression, 1 (fast, the default) to 9 (smallest files)')
-    ap.add_argument('--views', type=int, default=4, choices=(1, 2, 3, 4),
-                    help='with beta-map-draw: how many of the four directions to draw (1: a quarter of the work, '
-                         'and the page has no turn buttons)')
     a = ap.parse_args()
-    if a.views != 4 and a.no_drawer: sys.exit('--views needs beta-map-draw (the Python drawing always does all four)')
     # Draw at the lowest CPU priority (the drawer and worker processes inherit it): on a small computer that also
     # runs the game server, the server comes first and the map is drawn in the spare time. Costs nothing when idle.
     try: os.nice(19)

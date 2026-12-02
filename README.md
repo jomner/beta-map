@@ -59,14 +59,11 @@ regions and the tiles they touch. Times on a PC, for a world of 67 region files 
 
 | Run | Time |
 | --- | --- |
-| First run | 34 seconds |
+| First run | 27 seconds |
 | Nothing changed | Less than 1 second |
-| One region changed | 2.5 seconds |
+| One region changed | 2 seconds |
 
 If a run fails or you stop it, the website stays as it was.
-
-On a very slow computer, use `--views 1`. The drawer then draws one direction instead of four: a quarter of the work
-and of the disk space. The page then has no turn buttons.
 
 beta-map draws at the lowest CPU priority, so on a computer that also runs your server, the server always comes first
 and the map is drawn in the time left over. A draw still shows as busy (near 100% of a core) while it runs; that's
@@ -84,7 +81,6 @@ time nothing else wanted.
 | `--every HOURS` | If you draw the map on a schedule (cron, Task Scheduler): how many hours apart, 1, 2, 3, 4, 6, 8, 12 or 24. The page then shows "Next update 6:30 PM (in 2h 5m)" in each viewer's own time zone. Keep it the same as your schedule |
 | `--at HH:MM` | With `--every`: the time of one of the draws, in your computer's own time, like cron (default `00:00`). Example: cron `30 */6 * * *` is `--every 6 --at 00:30` |
 | `--cache DIR` | Where the drawings are kept between runs (default: the output folder's name plus `-cache`) |
-| `--views N` | How many of the four directions to draw, 1 to 4 (default 4) |
 | `--png-level N` | Tile compression, 1 (fastest, the default) to 9 (smallest files, slower) |
 | `--drawer PATH` | Use this drawer |
 | `--no-drawer` | Draw in Python, even if there's a compiler |
@@ -192,7 +188,7 @@ bash tests/drawer-test.sh path/to/world-copy
 ```
 
 It checks that the drawer makes the same pixels as Python, also after a Python run in between, a deleted site, a run
-that fails halfway, and a change of `--views`. `tests/fuzz.py` tests the drawer with damaged region files (the
+that fails halfway. `tests/fuzz.py` tests the drawer with damaged region files (the
 instructions are at the top of the file).
 
 ## Credits and licences

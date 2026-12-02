@@ -8,8 +8,7 @@
 #   3  a run with --no-drawer in between (which removes the drawer's tiles), then the drawer: everything comes back
 #   4  the site deleted but the cache kept: everything comes back
 #   5  a run stopped halfway: the site doesn't change; the next run finishes it
-#   6  --views 1, then 4 again: the same as the Python drawing
-#   7  region files named r.00.0.mcr and r.+0.0.mcr are ignored by both drawers
+#   6  region files named r.00.0.mcr and r.+0.0.mcr are ignored by both drawers
 set -u
 HERE=$(cd "$(dirname "$0")/.." && pwd); WORLD=$(cd "$1" && pwd)
 W=$(mktemp -d /tmp/bm-test-XXXX); BM="$W/bm"; fails=0
@@ -40,12 +39,11 @@ if [ $code -ne 0 ] && grep -q "drawing" "$W/stop.log" && [ "$(tilesum "$W/c")" =
 else echo "FAIL 5a exit $code, site changed: $([ "$(tilesum "$W/c")" = "$before" ] && echo no || echo yes)"; tail -3 "$W/stop.log"; fails=$((fails + 1)); fi
 cp "$W/keep.mcr" "$WORLD/region/$1"                     # (back as it was, so the Python drawing still applies)
 draw "$W/c"; check "5b the next run is right again" "$W/c"
-draw "$W/c" --views 1; draw "$W/c"; check "6 --views 1, then all four again" "$W/c"
 want=$(ls "$WORLD/region" | grep -cE '^r\.-?(0|[1-9][0-9]*)\.-?(0|[1-9][0-9]*)\.mcr$')
 got_py=$(grep -oE '[0-9]+ Overworld' "$W/py-run.log" | head -1 | cut -d' ' -f1)
 got_c=$(grep -oE '^[0-9]+ Overworld' "$W/run.log" | head -1 | cut -d' ' -f1)
-if [ "$got_py" = "$want" ] && [ "$got_c" = "$want" ]; then echo "PASS 7 odd names ignored ($want regions in both)"
-else echo "FAIL 7 regions: expected $want, Python $got_py, drawer $got_c"; fails=$((fails + 1)); fi
+if [ "$got_py" = "$want" ] && [ "$got_c" = "$want" ]; then echo "PASS 6 odd names ignored ($want regions in both)"
+else echo "FAIL 6 regions: expected $want, Python $got_py, drawer $got_c"; fails=$((fails + 1)); fi
 rm -f "$WORLD/region/r.00.0.mcr" "$WORLD/region/r.+0.0.mcr"
 rm -rf "$W"
 echo "$fails failure(s)"; exit $((fails > 0))

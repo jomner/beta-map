@@ -6,7 +6,7 @@
  *   compilers (GCC 4 defaults to C89), and because in ISO C mode GCC doesn't fuse a multiply and an add into one
  *   rounding: fused, some see-through pixels come out 1 off from beta_map.py's. The pragmas below say the same.
  *
- *   beta-map-draw WORLD CACHE STORE [--png-level 0..9] [--views 1..4]
+ *   beta-map-draw WORLD CACHE STORE [--png-level 0..9]
  *
  * STORE gets the tiles (STORE/<layer>/<zoom>/<x>_<y>.png, the same layers as beta_map.py) and keeps them between
  * runs; CACHE keeps each region's drawing cut into tile pieces, and a list of the region files it drew (size, time
@@ -19,10 +19,10 @@
  * in STORE (.drawn) carry the same run id; when they don't match (the tiles were deleted, or beta_map.py drew in
  * Python, which removes them) everything is drawn again.
  *
- * Memory: a region file, the top-down data of its 512 x 512 columns, the blocks each column shows (from a little
- * under the ground to its top), and a 512 x 1280 strip of the picture at a time: the isometric picture of a region is
- * 2048 px wide, and every pixel column of it comes only from the blocks on one diagonal (x - z), so it's drawn in
- * strips that line up with the tiles. Typically 15 to 30 MB in all.
+ * Memory: the region file one chunk at a time (and three rows of 32 chunks unpacked), the top-down data of its
+ * 512 x 512 columns, the blocks each column shows (from a little under the ground to its top), and a 512 x 1280 strip
+ * of the picture at a time: the isometric picture of a region is 2048 px wide, and every pixel column of it comes only
+ * from the blocks on one diagonal (x - z), so it's drawn in strips that line up with the tiles. About 30 MB in all.
  *
  * Big-endian safe (the region files are big-endian anyway): it runs on PowerPC, like a Wii. */
 #define _FILE_OFFSET_BITS 64
@@ -45,11 +45,13 @@
 #ifdef _WIN32
 #include <direct.h>
 #define MKDIR(p) _mkdir(p)
+#define fseeko _fseeki64
 #else
 #define MKDIR(p) mkdir(p, 0755)
 #endif
 
-#define DRAW_VERSION "c4"   /* bump when the drawing or the cache changes: everything is redrawn (c4: fog backgrounds) */
+#define DRAW_VERSION "c5"   /* bump when the drawing or the cache changes: everything is redrawn (c5: pieces keep only
+                               each row's drawn part) */
 #define MAX_REGION 100000   /* region coordinates beyond this (the world border is at 58,594) are ignored */
 #define T 512
 #define IW 2048
@@ -59,8 +61,7 @@
 #define MINZ (-4)
 #define INF 255
 
-static int png_level = 1;
-static int NV = 4;          /* how many of the four directions to draw (--views): 1 is a quarter of the work */
+static int png_level = 1;   /* (1, no PNG filter: measured on our tiles, the fastest, and no other fast choice is smaller) */
 /* Where there's no world: the game's own fog colour (Beta 1.7.3: the Overworld's daytime fog 0.753, 0.847, 1.0; the
    Nether's 0.2, 0.03, 0.03), so the map's edges fade into it like the edge of view in game. The page uses the same. */
 static const unsigned char BGS[2][3] = {{192, 216, 255}, {51, 8, 8}};
@@ -187,7 +188,8 @@ static unsigned char ST[256], WATER[256], CLEAR[256], TREE[256], SMALL[256];
 #define C_OTHER 97
 #define C_SURF 100
 #define C_WOOL 128
-static unsigned char CODE_RGB[256][3];
+static unsigned char CODE_RGB[256][3], CODE_L[256][3], CODE_R[256][3];   /* a block's top, left and right side */
+static void shade(const unsigned char *c, double f, unsigned char *o) { for (int i = 0; i < 3; i++) o[i] = sat((int)(c[i] * f)); }
 
 static void tables(void) {
     static const int col[][4] = {{1,125,125,125},{2,106,160,64},{3,134,96,67},{4,112,112,112},{5,180,144,90},{7,60,60,60},
@@ -215,7 +217,7 @@ static void tables(void) {
     for (int c = 0; c < 256; c++) {
         const unsigned char *rgb = c < 97 && HAS_COL[c] ? COL[c] : OTHER;
         if (c >= C_WOOL && c < C_WOOL + 16) rgb = WOOL[c - C_WOOL];
-        memcpy(CODE_RGB[c], rgb, 3);
+        memcpy(CODE_RGB[c], rgb, 3); shade(rgb, 0.70, CODE_L[c]); shade(rgb, 0.86, CODE_R[c]);
     }
 }
 static const unsigned char *col_rgb(int id) { return id < 256 && HAS_COL[id] ? COL[id] : OTHER; }
@@ -293,12 +295,13 @@ static int level_arrays(const unsigned char *p, const unsigned char *e, const un
 }
 
 /* ------------------------------------------------------------------ one region file */
-/* Chunks are unpacked once each, a row of 32 at a time, keeping three rows: a column's drawing starts 2 under the
+/* The file isn't kept in memory (up to some MB): its 4 KB of chunk places are, and each chunk is read when it's
+ * unpacked. Chunks are unpacked once each, a row of 32 at a time, keeping three rows: a column's drawing starts 2 under the
  * lowest ground within NEAR (12) blocks, so a row's starts are known once the next row is read, and the blocks kept
  * for a column reach down to its neighbours' starts, known one row later again. */
 #define KEEP_ROWS 3
 typedef struct {
-    unsigned char *file; size_t len; unsigned char *out; size_t cap;
+    FILE *f; long long len; unsigned char head[4096], *in, *out; size_t incap, cap;
     z_stream zraw, zany; int raw_ok, any_ok;
     unsigned char *rows;                               /* KEEP_ROWS x 32 chunks x (Blocks 32768 + Data 16384) */
     unsigned char ok[KEEP_ROWS][32];
@@ -308,17 +311,21 @@ typedef struct {
 /* chunk i's Blocks and Data, or -1 (missing or broken: it stays blank, as in beta_map.py). zlib data (nearly all)
  * is unpacked raw, past its 2-byte header: zlib's checksum costs a tenth of the whole run otherwise. */
 static int chunk(Reader *r, int i, const unsigned char **blocks, const unsigned char **data) {
-    uint32_t loc = be32(r->file + 4 * i);
+    uint32_t loc = be32(r->head + 4 * i);
     if (!loc) return -1;
-    size_t off = (size_t)(loc >> 8) * 4096;
+    long long off = (long long)(loc >> 8) * 4096;
     if (off + 5 > r->len) return -1;
-    size_t ln = be32(r->file + off);
+    unsigned char h5[5];
+    if (fseeko(r->f, off, SEEK_SET) || fread(h5, 1, 5, r->f) != 5) return -1;
+    size_t ln = be32(h5);
     if (ln < 1) return -1;
     size_t cn = ln - 1;
-    if (cn > r->len - off - 5) cn = r->len - off - 5;
-    const unsigned char *in = r->file + off + 5;
+    if ((long long)cn > r->len - off - 5) cn = (size_t)(r->len - off - 5);
+    if (r->incap < cn) { r->incap = cn; r->in = xrealloc(r->in, cn); }
+    if (fread(r->in, 1, cn, r->f) != cn) return -1;
+    const unsigned char *in = r->in;
     z_stream *z;
-    if (r->file[off + 4] == 2) {                     /* zlib, as beta_map.py: a bad header is a broken chunk */
+    if (h5[4] == 2) {                     /* zlib, as beta_map.py: a bad header is a broken chunk */
         if (cn <= 2 || (in[0] & 15) != 8 || (in[1] & 32) || (in[0] * 256 + in[1]) % 31) return -1;
         if (!r->raw_ok) { memset(&r->zraw, 0, sizeof r->zraw); if (inflateInit2(&r->zraw, -15) != Z_OK) return -1; r->raw_ok = 1; }
         else inflateReset(&r->zraw);
@@ -345,11 +352,14 @@ static int chunk(Reader *r, int i, const unsigned char **blocks, const unsigned 
 }
 
 /* per column, index z * 512 + x (the region's own, unturned coordinates) */
+typedef struct {                                    /* (together: drawing a column reads them all, at once) */
+    uint32_t off;                                    /* where its blocks are in codes */
+    unsigned char exists, h, up, start, lo, hi;      /* top block, highest drawn, where drawing starts, lowest and
+                                                        highest kept (one over the highest drawn: the Nether's top can
+                                                        be under solid rock, when the roof has no air under it) */
+} Col;
 typedef struct {
-    unsigned char *exists, *h, *up, *start, *lo, *hi;   /* top block, highest drawn, where drawing starts, lowest and
-                                                       highest kept (one over the highest drawn: the Nether's top can be
-                                                       under solid rock, when the roof has no air under it) */
-    uint32_t *off; unsigned char *codes; size_t ncodes, capcodes;
+    Col *col; unsigned char *codes; size_t ncodes, capcodes;
     unsigned char *gr, *rowmin, *water;              /* ground (INF: no column), its min along x within NEAR, water top */
 } Columns;
 
@@ -395,7 +405,7 @@ static void row_read(Reader *r, int q, int nether, Columns *c, unsigned char *fl
             const unsigned char *col = blocks + base;
             int y = top_of(col, nether, &hy);
             if (y < 0) continue;
-            c->exists[idx] = 1; c->h[idx] = y; c->up[idx] = nether ? y : hy;
+            c->col[idx].exists = 1; c->col[idx].h = y; c->col[idx].up = nether ? y : hy;
             int g = y;
             while (g > 0 && (CLEAR[col[g]] || TREE[col[g]])) g--;
             c->gr[idx] = g;
@@ -415,7 +425,7 @@ static void row_start(int q, Columns *c) {
         int m = INF;
         for (int j = imax(0, z - NEAR); j <= imin(T - 1, z + NEAR); j++) if (c->rowmin[j * T + x] < m) m = c->rowmin[j * T + x];
         int fl = m == INF ? 0 : imax(0, m - 2), idx = z * T + x;
-        c->start[idx] = c->exists[idx] ? imin(c->h[idx], fl) : 0;
+        c->col[idx].start = c->col[idx].exists ? imin(c->col[idx].h, fl) : 0;
     }
 }
 /* chunk row q (once row q + 1's starts are known): the blocks each column shows, as codes, from the lowest start of
@@ -428,17 +438,17 @@ static void row_codes(Reader *r, int q, Columns *c) {
         int ox = cx * 16, oz = q * 16;
         for (int lx = 0; lx < 16; lx++) for (int lz = 0; lz < 16; lz++) {
             int x = ox + lx, z = oz + lz, idx = z * T + x, base = lx * 2048 + lz * 128;
-            if (!c->exists[idx]) continue;
-            int lo = c->start[idx];
-            if (x > 0 && c->exists[idx - 1]) lo = imin(lo, c->start[idx - 1]);
-            if (x < T - 1 && c->exists[idx + 1]) lo = imin(lo, c->start[idx + 1]);
-            if (z > 0 && c->exists[idx - T]) lo = imin(lo, c->start[idx - T]);
-            if (z < T - 1 && c->exists[idx + T]) lo = imin(lo, c->start[idx + T]);
+            if (!c->col[idx].exists) continue;
+            int lo = c->col[idx].start;
+            if (x > 0 && c->col[idx - 1].exists) lo = imin(lo, c->col[idx - 1].start);
+            if (x < T - 1 && c->col[idx + 1].exists) lo = imin(lo, c->col[idx + 1].start);
+            if (z > 0 && c->col[idx - T].exists) lo = imin(lo, c->col[idx - T].start);
+            if (z < T - 1 && c->col[idx + T].exists) lo = imin(lo, c->col[idx + T].start);
             const unsigned char *col = blocks + base;
-            int hi = imin(127, c->up[idx] + 1), n = hi - lo + 1;
-            c->lo[idx] = lo; c->hi[idx] = hi;
+            int hi = imin(127, c->col[idx].up + 1), n = hi - lo + 1;
+            c->col[idx].lo = lo; c->col[idx].hi = hi;
             if (c->ncodes + n > c->capcodes) { c->capcodes = (c->ncodes + n) * 2; c->codes = xrealloc(c->codes, c->capcodes); }
-            c->off[idx] = (uint32_t)c->ncodes;
+            c->col[idx].off = (uint32_t)c->ncodes;
             unsigned char *o = c->codes + c->ncodes; c->ncodes += n;
             for (int y = lo; y <= hi; y++) {
                 int b = col[y], code = b;
@@ -457,7 +467,7 @@ static void row_codes(Reader *r, int q, Columns *c) {
 }
 
 static void read_region(Reader *r, int nether, Columns *c, unsigned char *flat, unsigned char *hp) {
-    memset(c->exists, 0, T * T); memset(c->gr, INF, T * T); memset(c->water, 0, T * T);
+    memset(c->col, 0, T * T * sizeof(Col)); memset(c->gr, INF, T * T); memset(c->water, 0, T * T);
     const unsigned char *BG = BGS[nether ? 1 : 0];
     for (int i = 0; i < T * T; i++) memcpy(flat + 3 * i, BG, 3);
     memset(hp, 0, 3 * T * T);
@@ -483,12 +493,28 @@ static void read_region(Reader *r, int nether, Columns *c, unsigned char *flat, 
 typedef struct { unsigned char *rgb, *mask, *wet, *under, *under_a, *tor; int s0, s1; } Strip;
 static Strip S;
 
-static void put(int row, int x, const unsigned char *c) {
+static inline void put(int row, int x, const unsigned char *c) {
     if (x < S.s0 || x >= S.s1) return;
     int q = row * SW + x - S.s0;
     memcpy(S.rgb + 3 * q, c, 3); S.mask[q] = 255; S.wet[q] = 0; S.tor[q] = 0;
 }
-static void blend(int row, int x, const unsigned char *c, double a, int water) {
+/* a solid block: the top (2 pixels, then 4) and two sides (2 x 2 each), straight into the strip when it's all inside */
+static void cube(int row, int X, const unsigned char *t, const unsigned char *l, const unsigned char *r) {
+    if (X < S.s0 || X + 3 >= S.s1) {
+        put(row, X + 1, t); put(row, X + 2, t);
+        for (int x = 0; x < 4; x++) put(row + 1, X + x, t);
+        for (int rr = 2; rr <= 3; rr++) { put(row + rr, X, l); put(row + rr, X + 1, l); put(row + rr, X + 2, r); put(row + rr, X + 3, r); }
+        return;
+    }
+    static const signed char PX[14] = {1, 2, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3}, PY[14] = {0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3};
+    for (int i = 0; i < 14; i++) {
+        int q = (row + PY[i]) * SW + X - S.s0 + PX[i];
+        const unsigned char *c = i < 6 ? t : (PX[i] < 2 ? l : r);
+        unsigned char *o = S.rgb + 3 * q; o[0] = c[0]; o[1] = c[1]; o[2] = c[2];
+        S.mask[q] = 255; S.wet[q] = 0; S.tor[q] = 0;
+    }
+}
+static inline void blend(int row, int x, const unsigned char *c, double a, int water) {
     if (x < S.s0 || x >= S.s1) return;
     int q = row * SW + x - S.s0;
     unsigned char p0[3]; int a0;
@@ -500,7 +526,6 @@ static void blend(int row, int x, const unsigned char *c, double a, int water) {
     double m = nearbyint(255 * a + a0 * (1 - a));   /* Python's round(): halves to even */
     S.mask[q] = m > 255 ? 255 : (unsigned char)(int)m; S.tor[q] = 0;
 }
-static void shade(const unsigned char *c, double f, unsigned char *o) { for (int i = 0; i < 3; i++) o[i] = sat((int)(c[i] * f)); }
 static void torch(int row, int x, int v) { if (x >= S.s0 && x < S.s1) S.tor[row * SW + x - S.s0] = v; }
 
 static void sprite(int b, int row, int X) {
@@ -527,13 +552,17 @@ static void sprite(int b, int row, int X) {
     }
 }
 
-static int orig_of(int lx, int lz, int k) {            /* view k's (lx, lz) -> the region's own column index */
-    for (int i = 0; i < k; i++) { int a = lx; lx = lz; lz = 511 - a; }
-    return lz * T + lx;
+static inline int orig_of(int lx, int lz, int k) {     /* view k's (lx, lz) -> the region's own column index: each */
+    switch (k) {                                       /* quarter turn is (lx, lz) -> (lz, 511 - lx) */
+    case 1: return (511 - lx) * T + lz;
+    case 2: return (511 - lz) * T + 511 - lx;
+    case 3: return lx * T + 511 - lz;
+    default: return lz * T + lx;
+    }
 }
-static int code_at(const Columns *c, int idx, int y) {
-    if (y < c->lo[idx] || y > c->hi[idx]) return 0;
-    return c->codes[c->off[idx] + y - c->lo[idx]];
+static inline int code_at(const Columns *c, int idx, int y) {
+    if (y < c->col[idx].lo || y > c->col[idx].hi) return 0;
+    return c->codes[c->col[idx].off + y - c->col[idx].lo];
 }
 
 static void draw_strip(const Columns *c, int k) {
@@ -546,16 +575,18 @@ static void draw_strip(const Columns *c, int k) {
         memset(S.under + 3 * q, 0, 3 * w); memset(S.under_a + q, 0, w); memset(S.tor + q, 0, w);
     }
     for (int v = 0; v < 1023; v++) {                   /* back to front: x + z grows towards the viewer */
-        for (int lx = imax(0, v - 511); lx <= imin(511, v); lx++) {
+        /* (only the columns that reach into the strip: X = 4 lx - 2 v + 1022, from s0 - 3 to s1 - 1) */
+        int lx0 = imax(imax(0, v - 511), floordiv(S.s0 - 1025 + 2 * v + 3, 4)), lx1 = imin(imin(511, v), floordiv(S.s1 - 1023 + 2 * v, 4));
+        for (int lx = lx0; lx <= lx1; lx++) {
             int lz = v - lx, X = 2 * (lx - lz) + 1022;
             if (X + 3 < S.s0 || X >= S.s1) continue;
             int idx = orig_of(lx, lz, k);
-            if (!c->exists[idx]) continue;
-            int up = c->up[idx];
+            if (!c->col[idx].exists) continue;
+            int up = c->col[idx].up;
             int i1 = lx < 511 ? orig_of(lx + 1, lz, k) : -1, i2 = lz < 511 ? orig_of(lx, lz + 1, k) : -1;
-            int e1 = i1 >= 0 && c->exists[i1], e2 = i2 >= 0 && c->exists[i2];
-            int h1 = e1 ? c->h[i1] : -1, h2 = e2 ? c->h[i2] : -1;
-            for (int y = c->start[idx]; y <= up; y++) {
+            int e1 = i1 >= 0 && c->col[i1].exists, e2 = i2 >= 0 && c->col[i2].exists;
+            int h1 = e1 ? c->col[i1].h : -1, h2 = e2 ? c->col[i2].h : -1;
+            for (int y = c->col[idx].start; y <= up; y++) {
                 int b = code_at(c, idx, y);
                 if (!b) continue;
                 int row = (lx + lz) - 2 * y + 254;
@@ -585,20 +616,19 @@ static void draw_strip(const Columns *c, int k) {
                     blend(row + 2, X + 2, g9, 0.38, 0); blend(row + 2, X + 3, g9, 0.38, 0); blend(row + 3, X + 2, g9, 0.38, 0); blend(row + 3, X + 3, g9, 0.38, 0);
                     continue;
                 }
-                const unsigned char *t = CODE_RGB[b]; unsigned char l[3], r[3];
-                shade(t, 0.70, l); shade(t, 0.86, r);
-                put(row, X + 1, t); put(row, X + 2, t);
-                for (int x = 0; x < 4; x++) put(row + 1, X + x, t);
-                for (int rr = 2; rr <= 3; rr++) { put(row + rr, X, l); put(row + rr, X + 1, l); put(row + rr, X + 2, r); put(row + rr, X + 3, r); }
+                cube(row, X, CODE_RGB[b], CODE_L[b], CODE_R[b]);
             }
         }
     }
 }
 
 /* ------------------------------------------------------------------ tile pieces (CACHE/p-<world>-<view>-<rx>_<rz>.bin) */
-/* A region's picture in view k, cut at the tile edges: per piece the tile, its place in it, and zlib(alpha, rgb
- * (premultiplied by alpha), torch codes). Header: "BMP2", count; then 28-byte entries; then the data. */
-typedef struct { int tx, ty, x0, y0, w, h; uint32_t off, len; } Piece;
+/* A region's picture in view k, cut at the tile edges: per piece the tile, its place in it, and raw deflate of: each
+ * row's drawn part (from, to: 2 bytes each; a region's picture is a diamond, so that's under half of it), then those
+ * parts' alpha, rgb (premultiplied by alpha) and torch codes. Header: "BMP3", count; then 32-byte entries (the last
+ * is the unpacked size); then the data. */
+typedef struct { int tx, ty, x0, y0, w, h; uint32_t off, len, raw; } Piece;
+#define PIECE_MAX (4 * T + 5 * (size_t)SW * T)    /* the most a piece unpacks to */
 typedef struct { Piece *p; int n, cap; unsigned char *data; size_t dn, dcap; } Pieces;
 
 static void turn_region(int *rx, int *rz, int k) { for (int i = 0; i < k; i++) { int a = *rx; *rx = -*rz - 1; *rz = a; } }
@@ -607,62 +637,77 @@ static void cut_strip(Pieces *ps, int X0, int Y0, unsigned char *tmp) {
     int w = S.s1 - S.s0, tx = floordiv(X0 + S.s0, T), x0 = X0 + S.s0 - tx * T;
     for (int r0 = 0; r0 < IH; ) {
         int ty = floordiv(Y0 + r0, T), r1 = imin(IH, (ty + 1) * T - Y0), h = r1 - r0;
-        int any = 0;
-        for (int row = r0; row < r1 && !any; row++)
-            for (int x = 0; x < w; x++) if (S.mask[row * SW + x] || S.tor[row * SW + x]) { any = 1; break; }
-        if (any) {
-            size_t n = (size_t)w * h;
+        size_t n = 0;                                  /* each row's drawn part, and how much that is in all */
+        static int from[T], to[T];
+        for (int row = r0; row < r1; row++) {
+            const unsigned char *m = S.mask + row * SW, *t = S.tor + row * SW;
+            int a = 0, b = w;
+            while (a < w && !m[a] && !t[a]) a++;
+            while (b > a && !m[b - 1] && !t[b - 1]) b--;
+            from[row - r0] = a; to[row - r0] = b; n += b - a;
+        }
+        if (n) {
+            size_t raw = 4 * (size_t)h + 5 * n;
+            unsigned char *al = tmp + 4 * h, *rgb = al + n, *tor = rgb + 3 * n;
             for (int row = r0; row < r1; row++) {
-                size_t o = (size_t)(row - r0) * w, q = (size_t)row * SW;
-                memcpy(tmp + o, S.mask + q, w); memcpy(tmp + n + 3 * o, S.rgb + 3 * q, 3 * w); memcpy(tmp + 4 * n + o, S.tor + q, w);
+                int a = from[row - r0], m = to[row - r0] - a; size_t q = (size_t)row * SW + a;
+                unsigned char *e = tmp + 4 * (row - r0); e[0] = a >> 8; e[1] = a; e[2] = (a + m) >> 8; e[3] = a + m;
+                memcpy(al, S.mask + q, m); memcpy(rgb, S.rgb + 3 * q, 3 * m); memcpy(tor, S.tor + q, m);
+                al += m; rgb += 3 * m; tor += m;
             }
-            uLongf zn = compressBound(5 * n);
+            uLongf zn = compressBound(raw) + 64;       /* (raw deflate: a little over compressBound to be safe) */
             if (ps->dcap < ps->dn + zn) { ps->dcap = (ps->dn + zn) * 2; ps->data = xrealloc(ps->data, ps->dcap); }
-            zn += 64;                                  /* (raw deflate: a little over compressBound to be safe) */
-            if (ps->dcap < ps->dn + zn) { ps->dcap = (ps->dn + zn) * 2; ps->data = xrealloc(ps->data, ps->dcap); }
-            if (pack(ps->data + ps->dn, &zn, tmp, 5 * n, 1, Z_DEFAULT_STRATEGY, -15) != Z_OK) { fprintf(stderr, "compress failed\n"); exit(2); }
+            if (pack(ps->data + ps->dn, &zn, tmp, raw, 1, Z_DEFAULT_STRATEGY, -15) != Z_OK) { fprintf(stderr, "compress failed\n"); exit(2); }
             if (ps->n == ps->cap) { ps->cap = ps->cap ? ps->cap * 2 : 32; ps->p = xrealloc(ps->p, ps->cap * sizeof(Piece)); }
             Piece *p = &ps->p[ps->n++];
-            p->tx = tx; p->ty = ty; p->x0 = x0; p->y0 = Y0 + r0 - ty * T; p->w = w; p->h = h; p->off = (uint32_t)ps->dn; p->len = (uint32_t)zn;
+            p->tx = tx; p->ty = ty; p->x0 = x0; p->y0 = Y0 + r0 - ty * T; p->w = w; p->h = h;
+            p->off = (uint32_t)ps->dn; p->len = (uint32_t)zn; p->raw = (uint32_t)raw;
             ps->dn += zn;
         }
         r0 = r1;
     }
 }
 static int save_pieces(const char *path, const Pieces *ps) {
-    size_t hn = 8 + 28 * (size_t)ps->n;
+    size_t hn = 8 + 32 * (size_t)ps->n;
     unsigned char *h = xmalloc(hn);
-    memcpy(h, "BMP2", 4); put32(h + 4, ps->n);
+    memcpy(h, "BMP3", 4); put32(h + 4, ps->n);
     for (int i = 0; i < ps->n; i++) {
-        unsigned char *e = h + 8 + 28 * i; const Piece *p = &ps->p[i];
+        unsigned char *e = h + 8 + 32 * i; const Piece *p = &ps->p[i];
         put32(e, (uint32_t)p->tx); put32(e + 4, (uint32_t)p->ty); put32(e + 8, p->x0); put32(e + 12, p->y0);
-        put32(e + 16, (uint32_t)(p->w << 16 | p->h)); put32(e + 20, p->off); put32(e + 24, p->len);
+        put32(e + 16, (uint32_t)(p->w << 16 | p->h)); put32(e + 20, p->off); put32(e + 24, p->len); put32(e + 28, p->raw);
     }
     int r = write_file(path, h, hn, ps->data, ps->dn);
     free(h); return r;
 }
-/* the piece of tile (tx, ty) in a pieces file: planes into buf (5 * w * h); 0 if there is one */
+/* the piece of tile (tx, ty) in a pieces file, unpacked into buf (PIECE_MAX); 0 if there is one */
 static int load_piece(const char *path, int tx, int ty, Piece *out, unsigned char *buf) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    unsigned char h[8], e[28]; int found = -1;
-    if (fread(h, 1, 8, f) == 8 && !memcmp(h, "BMP2", 4)) {
+    unsigned char h[8], e[32]; int found = -1;
+    if (fread(h, 1, 8, f) == 8 && !memcmp(h, "BMP3", 4)) {
         uint32_t n = be32(h + 4);
         for (uint32_t i = 0; i < n && n < 100000; i++) {
-            if (fread(e, 1, 28, f) != 28) break;
+            if (fread(e, 1, 32, f) != 32) break;
             if ((int32_t)be32(e) == tx && (int32_t)be32(e + 4) == ty) {
                 uint32_t x0 = be32(e + 8), y0 = be32(e + 12);
                 out->tx = tx; out->ty = ty;
                 out->w = be32(e + 16) >> 16; out->h = be32(e + 16) & 0xffff; out->off = be32(e + 20); out->len = be32(e + 24);
-                /* (our own file, but never trusted: it has to fit the tile, and its data its size) */
+                out->raw = be32(e + 28);
+                /* (our own file, but never trusted: it has to fit the tile, its rows the piece, and its data its size) */
                 if (x0 > T || y0 > T || out->w < 1 || out->h < 1 || out->w > T || out->h > T) break;
                 out->x0 = (int)x0; out->y0 = (int)y0;
                 if (out->x0 + out->w > T || out->y0 + out->h > T) break;
-                if (out->len > compressBound(5 * (uLong)out->w * out->h) + 64) break;
+                if (out->raw < 4u * out->h || out->raw > 4u * out->h + 5u * out->w * out->h || out->len > compressBound(out->raw) + 64) break;
                 unsigned char *z = xmalloc(out->len);
-                if (!fseek(f, 8 + 28 * (long)n + (long)out->off, SEEK_SET) && fread(z, 1, out->len, f) == out->len) {
-                    uLongf rn = 5 * (uLongf)out->w * out->h;
-                    if (!unpack_raw(buf, rn, z, out->len)) found = 0;
+                if (!fseek(f, 8 + 32 * (long)n + (long)out->off, SEEK_SET) && fread(z, 1, out->len, f) == out->len
+                    && !unpack_raw(buf, out->raw, z, out->len)) {
+                    size_t sum = 0; found = 0;
+                    for (int r = 0; r < out->h; r++) {
+                        int a = buf[4 * r] << 8 | buf[4 * r + 1], b = buf[4 * r + 2] << 8 | buf[4 * r + 3];
+                        if (a > b || b > out->w) found = -1;
+                        sum += b - a;
+                    }
+                    if (4 * (size_t)out->h + 5 * sum != out->raw) found = -1;
                 }
                 free(z); break;
             }
@@ -728,9 +773,10 @@ static void find_regions(const char *world) {
         closedir(d);
     }
 }
-static uint64_t fnv(const unsigned char *d, size_t n) {
-    uint64_t h = 1469598103934665603ULL;
-    for (size_t i = 0; i < n; i++) { h ^= d[i]; h *= 1099511628211ULL; }
+static uint64_t fnv(FILE *f) {                         /* the whole file's, read 64 KB at a time */
+    static unsigned char b[65536]; size_t n; uint64_t h = 1469598103934665603ULL;
+    rewind(f);
+    while ((n = fread(b, 1, sizeof b, f)) > 0) for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ULL; }
     return h;
 }
 
@@ -794,7 +840,9 @@ static int cmp_order(const void *a, const void *b) {
     const Order *p = a, *q = b;
     return p->key0 != q->key0 ? (p->key0 < q->key0 ? -1 : 1) : p->key1 != q->key1 ? (p->key1 < q->key1 ? -1 : 1) : 0;
 }
-static void compose_tile(int w, int k, int tx, int ty, unsigned char *buf, unsigned char *tb, unsigned char *planes, unsigned char *rgba) {
+/* tile (tx, ty) of view k from the pieces of the regions over it, back to front, into buf; written (or removed if
+ * nothing's there), with its torch layer. 1 if it has anything. */
+static int compose_tile(int w, int k, int tx, int ty, unsigned char *buf, unsigned char *tb, unsigned char *planes, unsigned char *rgba) {
     Order *ord = xmalloc((NR + 1) * sizeof(Order)); int n = 0;
     for (int i = 0; i < NR; i++) {
         const Region *g = &R[i];
@@ -811,20 +859,22 @@ static void compose_tile(int w, int k, int tx, int ty, unsigned char *buf, unsig
         char pp[1200]; Piece p;
         pieces_path(pp, sizeof pp, &R[ord[o].i], k);
         if (load_piece(pp, tx, ty, &p, planes)) continue;
-        size_t pn = (size_t)p.w * p.h;
-        const unsigned char *al = planes, *rgb = planes + pn, *tor = planes + 4 * pn;
-        for (int r = 0; r < p.h; r++) for (int x = 0; x < p.w; x++) {
-            size_t s = (size_t)r * p.w + x; int t = (p.y0 + r) * T + p.x0 + x;
-            int a = al[s];
-            if (a) {                                    /* covers torches of the regions behind */
-                drawn = 1; tb[t] = 0;
-                if (a == 255) memcpy(buf + 3 * t, rgb + 3 * s, 3);
-                else {
-                    double f = 1 - a / 255.0;
-                    for (int c = 0; c < 3; c++) buf[3 * t + c] = sat((int)(rgb[3 * s + c] + buf[3 * t + c] * f));
+        size_t pn = (p.raw - 4 * (size_t)p.h) / 5, s = 0;
+        const unsigned char *al = planes + 4 * p.h, *rgb = al + pn, *tor = rgb + 3 * pn;
+        for (int r = 0; r < p.h; r++) {
+            int a0 = planes[4 * r] << 8 | planes[4 * r + 1], a1 = planes[4 * r + 2] << 8 | planes[4 * r + 3];
+            for (int x = a0; x < a1; x++, s++) {
+                int t = (p.y0 + r) * T + p.x0 + x, a = al[s];
+                if (a) {                                /* covers torches of the regions behind */
+                    drawn = 1; tb[t] = 0;
+                    if (a == 255) memcpy(buf + 3 * t, rgb + 3 * s, 3);
+                    else {
+                        double f = 1 - a / 255.0;
+                        for (int c = 0; c < 3; c++) buf[3 * t + c] = sat((int)(rgb[3 * s + c] + buf[3 * t + c] * f));
+                    }
                 }
+                if (tor[s]) tb[t] = tor[s];
             }
-            if (tor[s]) tb[t] = tor[s];
         }
     }
     free(ord);
@@ -839,34 +889,58 @@ static void compose_tile(int w, int k, int tx, int ty, unsigned char *buf, unsig
         memcpy(rgba + 4 * i, TORCH[v], 4); if (v) any = 1;
     }
     if (any) tile_write(layer, 0, tx, ty, rgba, 1); else tile_remove(layer, 0, tx, ty);
+    return drawn;
 }
 
-static void zoom_out(const char *layer, const unsigned char *BG, TileSet *dirty, unsigned char *child, unsigned char *out) {
-    TileSet cur = *dirty, next = {0};
-    for (int z = -1; z >= MINZ; z--) {
-        next.n = 0;
-        for (int i = 0; i < cur.n; i++) ts_add(&next, floordiv(cur.xy[2 * i], 2), floordiv(cur.xy[2 * i + 1], 2));
-        ts_unique(&next);
-        for (int i = 0; i < next.n; i++) {
-            int px = next.xy[2 * i], pz = next.xy[2 * i + 1], have = 0;
-            for (int j = 0; j < T * T; j++) memcpy(out + 3 * j, BG, 3);
-            for (int qx = 0; qx < 2; qx++) for (int qz = 0; qz < 2; qz++) {
-                if (tile_read_rgb(layer, z + 1, px * 2 + qx, pz * 2 + qz, child)) continue;
-                have = 1;
-                for (int y = 0; y < T / 2; y++) {
-                    const unsigned char *r1 = child + (size_t)(2 * y) * T * 3, *r2 = r1 + T * 3;
-                    unsigned char *o = out + ((size_t)(qz * (T / 2) + y) * T + qx * (T / 2)) * 3;
-                    for (int x = 0; x < T / 2; x++)
-                        for (int c = 0; c < 3; c++) o[3 * x + c] = (r1[6 * x + c] + r1[6 * x + 3 + c] + r2[6 * x + c] + r2[6 * x + 3 + c]) >> 2;
-                }
-            }
-            if (have) tile_write(layer, z, px, pz, out, 0); else tile_remove(layer, z, px, pz);
-        }
-        if (cur.xy != dirty->xy) free(cur.xy);
-        cur = next; next = (TileSet){0};
+/* The zoomed-out tiles (zoom -1 to MINZ) over the redone ones, made as those go by: the redone tiles come in Z order
+ * (zorder below), so the four under each zoomed-out tile come one after another, and it's made in memory from them,
+ * reading back only those not redone. One tile in the making per zoom. */
+static struct { const char *layer; const unsigned char *BG; unsigned char *px[-MINZ], *child; int on[-MINZ], x[-MINZ], y[-MINZ], seen[-MINZ], have[-MINZ]; } Z;
+static void half_into(int d, int qx, int qy, const unsigned char *src) {   /* src at half size, into quarter (qx, qy) */
+    for (int y = 0; y < T / 2; y++) {
+        const unsigned char *r1 = src + (size_t)(2 * y) * T * 3, *r2 = r1 + T * 3;
+        unsigned char *o = Z.px[d] + ((size_t)(qy * (T / 2) + y) * T + qx * (T / 2)) * 3;
+        for (int x = 0; x < T / 2; x++)
+            for (int c = 0; c < 3; c++) o[3 * x + c] = (r1[6 * x + c] + r1[6 * x + 3 + c] + r2[6 * x + c] + r2[6 * x + 3 + c]) >> 2;
     }
-    if (cur.xy != dirty->xy) free(cur.xy);
 }
+static void zoom_feed(int d, int x, int y, const unsigned char *px);
+static void zoom_finish(int d) {                       /* the tile in the making at zoom -1 - d: done */
+    if (!Z.on[d]) return;
+    Z.on[d] = 0;
+    for (int q = 0; q < 4; q++)
+        if (!(Z.seen[d] >> q & 1) && !tile_read_rgb(Z.layer, -d, Z.x[d] * 2 + (q & 1), Z.y[d] * 2 + (q >> 1), Z.child)) {
+            half_into(d, q & 1, q >> 1, Z.child); Z.have[d] = 1;
+        }
+    if (Z.have[d]) tile_write(Z.layer, -1 - d, Z.x[d], Z.y[d], Z.px[d], 0); else tile_remove(Z.layer, -1 - d, Z.x[d], Z.y[d]);
+    if (d + 1 < -MINZ) zoom_feed(d + 1, Z.x[d], Z.y[d], Z.have[d] ? Z.px[d] : NULL);
+}
+/* tile (x, y) one zoom in from zoom -1 - d is done: its pixels, or NULL if it's empty */
+static void zoom_feed(int d, int x, int y, const unsigned char *px) {
+    int X = floordiv(x, 2), Y = floordiv(y, 2), q = (x - 2 * X) + 2 * (y - 2 * Y);
+    if (Z.on[d] && (Z.x[d] != X || Z.y[d] != Y)) zoom_finish(d);
+    if (!Z.on[d]) {
+        Z.on[d] = 1; Z.x[d] = X; Z.y[d] = Y; Z.seen[d] = Z.have[d] = 0;
+        for (int j = 0; j < T * T; j++) memcpy(Z.px[d] + 3 * j, Z.BG, 3);
+    }
+    Z.seen[d] |= 1 << q;
+    if (px) { half_into(d, q & 1, q >> 1, px); Z.have[d] = 1; }
+}
+static void zoom_start(const char *layer, const unsigned char *BG) { Z.layer = layer; Z.BG = BG; }
+static void zoom_end(void) { for (int d = 0; d < -MINZ; d++) zoom_finish(d); }
+
+/* Z order: the bits of x and y interleaved (from 2^20 up, so negative ones sort too), so tiles that share a
+ * zoomed-out tile, at every zoom, are next to each other */
+static uint64_t zkey(int x, int y) {
+    uint64_t k = 0; uint32_t a = (uint32_t)(x + (1 << 20)), b = (uint32_t)(y + (1 << 20));
+    for (int i = 0; i < 22; i++) k |= (uint64_t)(a >> i & 1) << (2 * i) | (uint64_t)(b >> i & 1) << (2 * i + 1);
+    return k;
+}
+static int cmp_z(const void *a, const void *b) {
+    const int *p = a, *q = b; uint64_t m = zkey(p[0], p[1]), n = zkey(q[0], q[1]);
+    return m < n ? -1 : m > n;
+}
+static void zorder(TileSet *s) { ts_unique(s); qsort(s->xy, s->n, 2 * sizeof(int), cmp_z); }
 
 /* ------------------------------------------------------------------ summary.json: extents and torch tiles */
 static int list_tiles(const char *layer, int **xy) {
@@ -899,7 +973,7 @@ static void summary(void) {
         if (!n) continue;
         fprintf(f, "%s\"%s\": {\"bounds\": [%d, %d, %d, %d]}", first ? "" : ", ", FLAT[w], x0 * T, z0 * T, (x1 + 1) * T, (z1 + 1) * T);
         first = 0;
-        for (int k = 0; k < NV; k++) {
+        for (int k = 0; k < 4; k++) {
             char layer[64]; int *xy; snprintf(layer, sizeof layer, "%s%d", ISO[w], k);
             int m = list_tiles(layer, &xy);
             if (m) {
@@ -973,7 +1047,7 @@ static void remove_live(const char *dir, const char *name, const char *layer, in
 static void stage_remove_dir(const char *layer, int z) {
     char d[1200]; snprintf(d, sizeof d, "%s/%s/%d", STORE, layer, z); each_png(d, remove_live, layer, z);
 }
-/* starting over (a new drawing version, other views, or a record that doesn't match the tiles): every tile there
+/* starting over (a new drawing version, or a record that doesn't match the tiles): every tile there
  * now is staged as removed (the ones drawn again replace that), and the old pieces go */
 static void start_over(void) {
     each_layer(stage_remove_dir);
@@ -998,12 +1072,8 @@ static void first_line(const char *path, char *out, size_t n) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "usage: beta-map-draw WORLD CACHE STORE [--png-level 0..9] [--views 1..4]\n(run by beta_map.py)\n"); return 1; }
-    for (int i = 4; i + 1 < argc; i++) {
-        if (!strcmp(argv[i], "--png-level")) png_level = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--views")) NV = atoi(argv[++i]);
-    }
-    if (NV < 1 || NV > 4) NV = 4;
+    if (argc < 4) { fprintf(stderr, "usage: beta-map-draw WORLD CACHE STORE [--png-level 0..9]\n(run by beta_map.py)\n"); return 1; }
+    for (int i = 4; i + 1 < argc; i++) if (!strcmp(argv[i], "--png-level")) png_level = atoi(argv[++i]);
     if (png_level < 0 || png_level > 9) png_level = 1;
     tables();
     snprintf(CACHE, sizeof CACHE, "%s", argv[2]); snprintf(STORE, sizeof STORE, "%s", argv[3]);
@@ -1012,12 +1082,12 @@ int main(int argc, char **argv) {
     each_layer(clear_stage_dir);
     find_regions(argv[1]);
 
-    /* what was drawn last time: the record's first line names the version, the views and the run, and the tiles'
+    /* what was drawn last time: the record's first line names the version and the run, and the tiles'
      * mark has to say the same, or the tiles aren't the ones the record describes */
     char statep[1200], markp[1200], head[256], mark[256], want[64];
     snprintf(statep, sizeof statep, "%s/state.txt", CACHE); snprintf(markp, sizeof markp, "%s/.drawn", STORE);
     first_line(statep, head, sizeof head); first_line(markp, mark, sizeof mark);
-    snprintf(want, sizeof want, "beta-map-draw " DRAW_VERSION " views %d run ", NV);
+    snprintf(want, sizeof want, "beta-map-draw " DRAW_VERSION " run ");
     int same_version = head[0] && !strncmp(head, want, strlen(want)) && !strcmp(head, mark);
     FILE *sf = same_version ? fopen(statep, "r") : NULL;
     if (sf) {
@@ -1045,7 +1115,7 @@ int main(int argc, char **argv) {
         if (R[i].dirty == KEEP) R[i].dirty = DRAW;     /* not in the record: new */
         else if (R[i].dirty == SAME_FILE) {            /* unchanged, if its pieces are all there */
             R[i].dirty = KEEP;
-            for (int k = 0; k < NV; k++) {
+            for (int k = 0; k < 4; k++) {
                 char p[1200]; pieces_path(p, sizeof p, &R[i], k);
                 FILE *t = fopen(p, "rb");
                 if (t) fclose(t); else R[i].dirty = DRAW;
@@ -1062,16 +1132,16 @@ int main(int argc, char **argv) {
         char d[1200];
         snprintf(d, sizeof d, "%s/%s/0", STORE, FLAT[w]); mkdirs(d);
         snprintf(d, sizeof d, "%s/%s/0", STORE, HEIGHT[w]); mkdirs(d);
-        for (int k = 0; k < NV; k++) {
+        for (int k = 0; k < 4; k++) {
             snprintf(d, sizeof d, "%s/%s%d/0", STORE, ISO[w], k); mkdirs(d);
             snprintf(d, sizeof d, "%s/%s%d-torches/0", STORE, ISO[w], k); mkdirs(d);
         }
     }
     TileSet iso_dirty[2][4] = {{{0}}}, flat_dirty[2] = {{0}};
     Columns c = {0};
-    c.exists = xmalloc(T * T); c.h = xmalloc(T * T); c.up = xmalloc(T * T); c.start = xmalloc(T * T); c.lo = xmalloc(T * T); c.hi = xmalloc(T * T);
-    c.off = xmalloc(T * T * sizeof(uint32_t)); c.gr = xmalloc(T * T); c.rowmin = xmalloc(T * T); c.water = xmalloc(T * T);
-    unsigned char *flat = xmalloc(3 * T * T), *hp = xmalloc(3 * T * T), *tmp = xmalloc(5 * (size_t)SW * T);
+    c.col = xmalloc(T * T * sizeof(Col));
+    c.gr = xmalloc(T * T); c.rowmin = xmalloc(T * T); c.water = xmalloc(T * T);
+    unsigned char *flat = xmalloc(3 * T * T), *hp = xmalloc(3 * T * T), *tmp = xmalloc(PIECE_MAX);
     S.rgb = xmalloc(3 * (size_t)SW * IH); S.mask = xmalloc((size_t)SW * IH); S.wet = xmalloc((size_t)SW * IH);
     S.under = xmalloc(3 * (size_t)SW * IH); S.under_a = xmalloc((size_t)SW * IH); S.tor = xmalloc((size_t)SW * IH);
     Reader rd = {0}; rd.rows = xmalloc((size_t)KEEP_ROWS * 32 * CHUNK_BYTES);
@@ -1081,27 +1151,28 @@ int main(int argc, char **argv) {
         if (!g->dirty) continue;
         char p[1200];
         if (!g->gone) {
-            rd.file = read_file(g->path, &rd.len);
-            if (!rd.file || rd.len < 8192) { free(rd.file); rd.file = NULL; g->gone = 1; }   /* gone while we looked */
+            rd.f = fopen(g->path, "rb");               /* (gone while we looked: as if it weren't there) */
+            if (!rd.f || fseeko(rd.f, 0, SEEK_END) || (rd.len = ftello(rd.f)) < 8192 || fseeko(rd.f, 0, SEEK_SET)
+                || fread(rd.head, 1, 4096, rd.f) != 4096) { if (rd.f) fclose(rd.f); rd.f = NULL; g->gone = 1; }
         }
         if (g->gone) {
-            for (int k = 0; k < 4; k++) { if (k < NV) iso_tiles(g, k, &iso_dirty[g->w][k]); pieces_path(p, sizeof p, g, k); remove(p); }
+            for (int k = 0; k < 4; k++) { iso_tiles(g, k, &iso_dirty[g->w][k]); pieces_path(p, sizeof p, g, k); remove(p); }
             ts_add(&flat_dirty[g->w], g->rx, g->rz);
             tile_remove(FLAT[g->w], 0, g->rx, g->rz); tile_remove(HEIGHT[g->w], 0, g->rx, g->rz);
             done++; continue;
         }
-        uint64_t h = fnv(rd.file, rd.len);
+        uint64_t h = fnv(rd.f);
         int drawn_before = 1;
-        for (int k = 0; k < NV && drawn_before; k++) { pieces_path(p, sizeof p, g, k); FILE *t = fopen(p, "rb"); if (t) fclose(t); else drawn_before = 0; }
-        if (g->dirty == CHECK && h == g->hash && drawn_before) { g->dirty = KEEP; free(rd.file); rd.file = NULL; done++; continue; }
+        for (int k = 0; k < 4 && drawn_before; k++) { pieces_path(p, sizeof p, g, k); FILE *t = fopen(p, "rb"); if (t) fclose(t); else drawn_before = 0; }
+        if (g->dirty == CHECK && h == g->hash && drawn_before) { g->dirty = KEEP; fclose(rd.f); rd.f = NULL; done++; continue; }
         g->hash = h; g->dirty = DRAW;
         printf("  drawing %s r.%d.%d (%d/%d)\n", WNAME[g->w], g->rx, g->rz, ++done, todo); fflush(stdout);
         read_region(&rd, g->w == 1, &c, flat, hp);
-        free(rd.file); rd.file = NULL;
+        fclose(rd.f); rd.f = NULL;
         tile_write(FLAT[g->w], 0, g->rx, g->rz, flat, 0);
         tile_write(HEIGHT[g->w], 0, g->rx, g->rz, hp, 0);
         ts_add(&flat_dirty[g->w], g->rx, g->rz);
-        for (int k = 0; k < NV; k++) {
+        for (int k = 0; k < 4; k++) {
             int rx, rz, X0, Y0; region_origin(g->rx, g->rz, k, &rx, &rz, &X0, &Y0);
             Pieces ps = {0};
             for (int s = 0; s < 5; s++) { S.s0 = S0[s]; S.s1 = S1[s]; draw_strip(&c, k); cut_strip(&ps, X0, Y0, tmp); }
@@ -1113,24 +1184,38 @@ int main(int argc, char **argv) {
     }
     if (rd.raw_ok) inflateEnd(&rd.zraw);
     if (rd.any_ok) inflateEnd(&rd.zany);
-    free(rd.out); free(rd.rows); free(c.codes); free(c.gr); free(c.rowmin); free(c.water);
+    free(rd.in); free(rd.out); free(rd.rows); free(c.codes); free(c.gr); free(c.rowmin); free(c.water);
     free(S.rgb); free(S.mask); free(S.wet); free(S.under); free(S.under_a); free(S.tor);
-    free(c.exists); free(c.h); free(c.up); free(c.start); free(c.lo); free(c.hi); free(c.off);
+    free(c.col);
 
-    /* the tiles those regions touch, then the zoomed-out ones over them */
+    /* the tiles those regions touch, and the zoomed-out ones over them as they go by */
     unsigned char *buf = xmalloc(3 * T * T), *tb = xmalloc(T * T), *rgba = xmalloc(4 * T * T);
+    for (int d = 0; d < -MINZ; d++) Z.px[d] = xmalloc(3 * T * T);
+    Z.child = hp;
     for (int w = 0; w < 2; w++) {
-        if (flat_dirty[w].n) { ts_unique(&flat_dirty[w]); zoom_out(FLAT[w], BGS[w], &flat_dirty[w], flat, hp); }
-        for (int k = 0; k < NV; k++) {
+        if (flat_dirty[w].n) {
+            zorder(&flat_dirty[w]); zoom_start(FLAT[w], BGS[w]);
+            for (int i = 0; i < flat_dirty[w].n; i++) {
+                int x = flat_dirty[w].xy[2 * i], y = flat_dirty[w].xy[2 * i + 1];
+                zoom_feed(0, x, y, tile_read_rgb(FLAT[w], 0, x, y, flat) ? NULL : flat);
+            }
+            zoom_end();
+        }
+        for (int k = 0; k < 4; k++) {
             TileSet *s = &iso_dirty[w][k];
             if (!s->n) continue;
-            ts_unique(s);
+            zorder(s);
             char layer[64]; snprintf(layer, sizeof layer, "%s%d", ISO[w], k);
             printf("  %s: %d tile(s) to redo\n", layer, s->n); fflush(stdout);
-            for (int i = 0; i < s->n; i++) compose_tile(w, k, s->xy[2 * i], s->xy[2 * i + 1], buf, tb, tmp, rgba);
-            zoom_out(layer, BGS[w], s, flat, hp);
+            zoom_start(layer, BGS[w]);
+            for (int i = 0; i < s->n; i++) {
+                int x = s->xy[2 * i], y = s->xy[2 * i + 1];
+                zoom_feed(0, x, y, compose_tile(w, k, x, y, buf, tb, tmp, rgba) ? buf : NULL);
+            }
+            zoom_end();
         }
     }
+    for (int d = 0; d < -MINZ; d++) free(Z.px[d]);
     free(buf); free(tb); free(rgba); free(flat); free(hp); free(tmp); free(png_buf);
     for (int w = 0; w < 2; w++) { free(flat_dirty[w].xy); for (int k = 0; k < 4; k++) free(iso_dirty[w][k].xy); }
 
@@ -1139,7 +1224,7 @@ int main(int argc, char **argv) {
      * match, so the next run starts over) */
     each_layer(commit_dir);
     char line[128], tmpstate[1300];
-    snprintf(line, sizeof line, "beta-map-draw " DRAW_VERSION " views %d run %lx-%lx\n", NV, (unsigned long)time(NULL), (unsigned long)clock());
+    snprintf(line, sizeof line, "beta-map-draw " DRAW_VERSION " run %lx-%lx\n", (unsigned long)time(NULL), (unsigned long)clock());
     snprintf(tmpstate, sizeof tmpstate, "%s.tmp", statep);
     sf = fopen(tmpstate, "w");
     if (!sf) { fprintf(stderr, "can't write %s\n", tmpstate); return 1; }
