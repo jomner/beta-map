@@ -76,8 +76,7 @@
   .row { display: flex; gap: calc(3 * var(--u)); }
   .row span { flex: 2; display: grid; place-items: center; color: var(--text);
               text-shadow: var(--u) var(--u) 0 var(--shadow); }   /* "NW": white, like other text (grey on the well was 1.4:1) */
-  /* under the zoom buttons, one button each: 3D / top-down and day / night. The icon is what's on screen now; a click
-     switches it */
+  /* under the zoom buttons, one button each: 3D / top-down and day / night. The icon is what a click switches to */
   #views { position: absolute; z-index: 1000; left: var(--margin);
            top: calc(var(--margin) + 2 * var(--bs) + 3 * var(--u) + 2 * var(--gap)); display: grid; gap: calc(2 * var(--gap)); }
   #views button { width: var(--bs); padding: 0 0 var(--u); }   /* (the black outline: with the zoom buttons', below) */
@@ -473,8 +472,8 @@
   map.zoomControl._zoomOutButton.innerHTML = pixels(cells(bar));
   // the back button on a player's card: a blocky "<"
   const BACK = cells((x, y) => y > 1 && y < 9 && (d => d >= 0 && d < 2)(x - (2.5 + Math.abs(y - 5))));
-  // The buttons. World: the pressed one is the world on show. 3D / 2D and day / night: one button each, its icon what's
-  // on screen now, a click switches it. A button that can't be used right now is greyed out rather than hidden, so
+  // The buttons. World: the pressed one is the world on show. 3D / 2D and day / night: one button each, its icon what
+  // a click switches to (a moon by day, a sun at night). A button that can't be used right now is greyed out rather than hidden, so
   // nothing moves: turning in top-down (it's always north up), day / night in the Nether.
   const $ = id => document.getElementById(id);
   const icon = (id, art, label) => { const b = $(id); b.innerHTML = pixels(art); b.title = label; b.setAttribute('aria-label', label); };
@@ -484,8 +483,8 @@
   function showButtons() {
     const hasTop = !!m.layers[WORLDS[world].mini];
     document.querySelectorAll('[data-world]').forEach(b => press(b, b.dataset.world === world, !m.layers[WORLDS[b.dataset.world].iso + '0']));
-    icon('view', top ? GRID : CUBE, top ? 'Top-down view, north up. Click for 3D' : '3D view. Click for top-down');
-    icon('time', isNight() ? MOON : SUN, isNight() ? 'Night. Click for day' : hasNight(world) ? 'Day. Click for night' : 'Day (no night here)');
+    icon('view', top ? CUBE : GRID, top ? '3D view' : 'Top-down view, north up');
+    icon('time', isNight() ? SUN : MOON, isNight() ? 'Day' : hasNight(world) ? 'Night' : 'Night (not drawn here)');
     $('view').disabled = !hasTop; $('time').disabled = !hasNight(world);
     press('left', false, top); press('right', false, top);
     $('left').removeAttribute('aria-pressed'); $('right').removeAttribute('aria-pressed');
