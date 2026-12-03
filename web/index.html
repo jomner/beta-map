@@ -29,13 +29,11 @@
           --text: #fff; --shadow: #3f3f3f; --dim: #c3b9b4; --dim-shadow: #6f6669;
           --font: Monocraft, ui-monospace, Consolas, monospace;
           /* Layout: every panel sits --margin from the screen's edges and --gap from the panel next to it. Top left:
-             the zoom buttons and the map's name; top right: how you're looking at it (minimap, world, turn, 3D / 2D,
-             day / night); bottom left: who and where (players, coordinates); bottom right: the chat. */
+             the zoom buttons with the 3D / 2D and day / night buttons under them, then the map's name; top right: the
+             minimap, world and turn; bottom left: the players and the coordinates; bottom right: the chat. */
           --margin: 14px; --gap: 8px;
           --bs: calc(20 * var(--u));       /* every button is this tall (and the square ones this wide) */
-          --side: calc(126 * var(--u));    /* the side panel (126: "Overworld" and "Nether" fit at equal widths) */
-          --lw: calc(188 * var(--u));      /* the bottom left boxes: this wide */
-          --line: calc(27 * var(--u)); }   /* and (closed) this tall */
+          --side: calc(126 * var(--u)); }  /* the side panel (126: "Overworld" and "Nether" fit at equal widths) */
   /* small screens, and phones held sideways (wide but short): the smaller scale, finger-sized buttons */
   @media (max-width: 600px), (max-height: 500px) { :root { --u: 1px; --bs: 32px; --side: 152px; } }
   * { border-radius: 0 !important; }
@@ -56,18 +54,18 @@
            border: calc(2 * var(--u)) solid; border-color: var(--face-hi) var(--face-lo) var(--face-lo) var(--face-hi);
            box-shadow: 0 0 0 var(--u) var(--edge); }
   #title { top: var(--margin); left: calc(var(--margin) + var(--bs) + var(--gap));
-           padding: calc(3 * var(--u)) calc(5 * var(--u)) calc(4 * var(--u));
-           max-width: calc(100vw - 2 * var(--margin) - var(--bs) - var(--side) - 2 * var(--gap)); box-sizing: border-box; }
+           max-width: calc(100vw - 2 * var(--margin) - var(--bs) - var(--side) - 2 * var(--gap));
+           padding: calc(3 * var(--u)) calc(5 * var(--u)) calc(4 * var(--u)); }
+  /* bottom left, each its own width: the players, and under them the coordinates */
+  #bl { position: absolute; z-index: 1000; left: var(--margin); bottom: var(--margin); max-width: calc(100vw - 2 * var(--margin));
+        display: flex; flex-direction: column; align-items: flex-start; gap: var(--gap); }
+  #bl .panel { position: relative; max-width: 100%; }
   #title h1 { margin: 0; font: inherit; }
   #title p { margin: var(--u) 0 0; color: var(--dim); text-shadow: var(--u) var(--u) 0 var(--dim-shadow); }
   #side { top: var(--margin); right: var(--margin); width: var(--side); padding: calc(3 * var(--u));
           display: grid; gap: calc(3 * var(--u)); }
-  /* bottom left, one width (--lw): the coordinates at the bottom, the players line (or the visitor counter) above */
-  #dock { position: absolute; z-index: 1000; left: var(--margin); bottom: var(--margin); width: var(--lw);
-          max-width: calc(100vw - 2 * var(--margin)); display: flex; flex-direction: column; gap: var(--gap); }
-  #dock .panel { position: relative; }
-  #coords { padding: calc(3 * var(--u)) calc(5 * var(--u)) calc(4 * var(--u)); white-space: nowrap; overflow: hidden;
-            height: var(--line); display: flex; align-items: center; }
+  #coords { padding: calc(3 * var(--u)) calc(5 * var(--u)) calc(4 * var(--u));
+            white-space: nowrap; }
 
   /* sunk wells */
   #well, .row span { box-sizing: border-box; background: var(--well); border: solid;
@@ -78,13 +76,14 @@
   .row { display: flex; gap: calc(3 * var(--u)); }
   .row span { flex: 2; display: grid; place-items: center; color: var(--text);
               text-shadow: var(--u) var(--u) 0 var(--shadow); }   /* "NW": white, like other text (grey on the well was 1.4:1) */
-  /* the view row: two pairs, [3D][2D] and [Day][Night], the pressed one is what's showing; the turn buttons above
-     line up with the first and the last of the four */
-  .row.views { gap: calc(6 * var(--u)); }
-  .row .pair { display: flex; gap: calc(3 * var(--u)); flex: 1 1 0; }
+  /* under the zoom buttons, one button each: 3D / top-down and day / night. The icon is what's on screen now; a click
+     switches it */
+  #views { position: absolute; z-index: 1000; left: var(--margin);
+           top: calc(var(--margin) + 2 * var(--bs) + 3 * var(--u) + 2 * var(--gap)); display: grid; gap: calc(2 * var(--gap)); }
+  #views button { width: var(--bs); padding: 0 0 var(--u); box-shadow: 0 0 0 var(--u) var(--edge); }
 
   /* buttons: one look and one height (--bs) everywhere; pressed: sunk; can't be used here: greyed out */
-  .row button, #players .btn, .leaflet-bar a, .leaflet-bar a:first-child, .leaflet-bar a:last-child {
+  .row button, #views button, #players .btn, .leaflet-bar a, .leaflet-bar a:first-child, .leaflet-bar a:last-child {
     box-sizing: border-box; height: var(--bs); background: var(--btn); color: var(--text); font: inherit; cursor: pointer;
     text-shadow: var(--u) var(--u) 0 var(--shadow); border: solid !important;
     border-width: calc(2 * var(--u)) var(--u) var(--u) var(--u) !important;
@@ -92,18 +91,18 @@
     box-shadow: none; }
   .row button { flex: 1 1 0; min-width: 0; padding: 0 var(--u) var(--u); }
   #players .btn { flex: none; min-width: var(--bs); padding: 0 calc(4 * var(--u)) var(--u); }
-  .row button:not(:disabled):hover, #players .btn:hover, .leaflet-bar a:hover { background: var(--btn-hover); color: var(--text); }
-  .row button:focus-visible, #players .btn:focus-visible, .leaflet-bar a:focus-visible { outline: var(--u) solid #f2c94c; outline-offset: var(--u); }
-  .row button:not(:disabled):active, .row button[aria-pressed="true"], .leaflet-bar a:active,
+  .row button:not(:disabled):hover, #views button:not(:disabled):hover, #players .btn:hover, .leaflet-bar a:hover { background: var(--btn-hover); color: var(--text); }
+  .row button:focus-visible, #views button:focus-visible, #players .btn:focus-visible, .leaflet-bar a:focus-visible { outline: var(--u) solid #f2c94c; outline-offset: var(--u); }
+  .row button:not(:disabled):active, .row button[aria-pressed="true"], #views button:not(:disabled):active, .leaflet-bar a:active,
   #players .btn:active, #players .btn[aria-pressed="true"] {
     background: var(--down); padding-top: var(--u); padding-bottom: 0;
     border-color: var(--down-lo) var(--down-hi) var(--down-hi) var(--down-lo) !important; }
-  .row button:disabled, .leaflet-bar a.leaflet-disabled { cursor: default; background: var(--btn); color: var(--dim);
+  .row button:disabled, #views button:disabled, .leaflet-bar a.leaflet-disabled { cursor: default; background: var(--btn); color: var(--dim);
     text-shadow: var(--u) var(--u) 0 var(--dim-shadow); }
-  .row button.turn { flex: 0 0 calc((100% - 12 * var(--u)) / 4); }
-  .row button svg, .leaflet-bar a svg { width: calc(10 * var(--u)); height: calc(10 * var(--u)); display: block; margin: 0 auto;
+  .row button.turn { flex: 0 0 var(--bs); }
+  .row button svg, #views button svg, .leaflet-bar a svg { width: calc(10 * var(--u)); height: calc(10 * var(--u)); display: block; margin: 0 auto;
               shape-rendering: crispEdges; filter: drop-shadow(var(--u) var(--u) 0 var(--shadow)); }
-  .row button:disabled svg { filter: drop-shadow(var(--u) var(--u) 0 var(--dim-shadow)); }
+  .row button:disabled svg, #views button:disabled svg { filter: drop-shadow(var(--u) var(--u) 0 var(--dim-shadow)); }
   #right svg { transform: scaleX(-1); filter: drop-shadow(calc(-1 * var(--u)) var(--u) 0 var(--shadow)); }
   #right:disabled svg { filter: drop-shadow(calc(-1 * var(--u)) var(--u) 0 var(--dim-shadow)); }
 
@@ -156,21 +155,18 @@
                  background-position: calc(-40 * var(--u)) calc(-8 * var(--u)); }
   /* ---- players (bottom left, above the coordinates): one line when closed; open, it grows upward into the list
      of everyone who ever joined, or one player's card */
-  #players { padding: calc(3 * var(--u)) calc(4 * var(--u)) calc(4 * var(--u));
+  #players { padding: calc(3 * var(--u)) calc(5 * var(--u)) calc(4 * var(--u));
              display: flex; flex-direction: column; gap: calc(3 * var(--u)); }
-  /* "Visitors": players who ever joined, an old-web hit counter: each digit in its own sunk slot. With live players
-     it's in the players line instead (#pl-head) */
-  #visits { padding: calc(3 * var(--u)) calc(4 * var(--u)) calc(4 * var(--u));
-            display: flex; align-items: center; justify-content: space-between; gap: calc(4 * var(--u)); }
-  #visits .lbl, #pl-head .all { color: var(--dim); text-shadow: var(--u) var(--u) 0 var(--dim-shadow); }
-  /* ---- chat (bottom right, above Visitors): the last lines everyone in the game saw (chat.json next to
+  #players.open { width: calc(184 * var(--u)); }
+  #pl-head .all { color: var(--dim); text-shadow: var(--u) var(--u) 0 var(--dim-shadow); }
+  /* ---- chat (bottom right): the last lines everyone in the game saw (chat.json next to
      players.json, from the server's own script). Read only: nothing can be sent from here */
   /* Drawn like the game's own chat and like the place names: white text on see-through black, no frame, so the map
      shows through */
   /* Always there (no open/close), and only while there's something to show: empty after a restart, it's hidden */
   #chat { right: var(--margin); bottom: var(--chat-bottom, var(--margin)); padding: 0;
           background: none; border: 0; box-shadow: none; width: calc(220 * var(--u)); max-width: calc(100vw - 2 * var(--margin)); }
-  /* placeChat() sets --chat-max to the room below the side panel (and --chat-bottom above the bottom left boxes when
+  /* placeChat() sets --chat-max to the room below the side panel (and --chat-bottom above the coordinates when
      the screen is too narrow for both side by side; it hides the chat, .away, when there's too little room, or when
      the open Players panel would cover it) */
   #chat.away { display: none; }
@@ -182,12 +178,6 @@
   #ch-list p { margin: 0 0 calc(2 * var(--u)); color: #fff; text-shadow: var(--u) var(--u) 0 #3f3f3f; line-height: 1.25;
                display: grid; grid-template-columns: 5ch 1fr; column-gap: calc(4 * var(--u)); }
   #ch-list time { color: #9a9a9a; text-shadow: var(--u) var(--u) 0 #262626; text-align: right; align-self: baseline; }
-  #odo { display: flex; gap: var(--u); }
-  #odo i { font-style: normal; display: block; width: calc(8 * var(--u)); padding: var(--u) 0 calc(2 * var(--u));
-           text-align: center; background: #2e2828; color: var(--text); text-shadow: var(--u) var(--u) 0 #000;
-           border: solid; border-width: calc(2 * var(--u)) var(--u) var(--u) var(--u);
-           border-color: var(--down-lo) var(--down-hi) var(--down-hi) var(--down-lo); }
-  #odo i.lead { color: #6a5f5f; text-shadow: none; }          /* the leading zeros, dimmed like an unlit wheel */
   /* clicking a player on the map follows them */
   .live b, .live span { cursor: pointer; }
   .live span { pointer-events: auto; }
@@ -201,10 +191,10 @@
   @keyframes ring { 0% { opacity: 1; background: #e6f8ff; } 6.25% { opacity: .75; background: #6ec8ff; } 12.5% { opacity: .55; }
                     18.75% { opacity: .38; } 25% { opacity: .24; } 31.25% { opacity: .12; } 37.5%, 100% { opacity: 0; } }
   @media (prefers-reduced-motion: reduce) { .live i.ring u { animation: none; opacity: .6; } }
-  #pl-head { order: 2; min-height: calc(var(--line) - 11 * var(--u)); display: flex; gap: calc(4 * var(--u)); justify-content: space-between; align-items: center;
+  #pl-head { order: 2; display: flex; gap: calc(6 * var(--u)); justify-content: space-between; align-items: baseline;
              font: inherit; color: var(--text); background: none; border: 0; padding: 0; cursor: pointer;
              text-shadow: var(--u) var(--u) 0 var(--shadow); white-space: nowrap; }
-  #pl-head .on { color: #6dff5a; text-shadow: var(--u) var(--u) 0 #1b3f16; flex: 1; text-align: left; }
+  #pl-head .on { color: #6dff5a; text-shadow: var(--u) var(--u) 0 #1b3f16; }
   #pl-head .on.off { color: var(--dim); text-shadow: var(--u) var(--u) 0 var(--dim-shadow); }
   /* the online light: a square pixel dot, in the text's colour */
   #pl-head .on::before { content: ""; display: inline-block; width: calc(4 * var(--u)); height: calc(4 * var(--u));
@@ -214,7 +204,7 @@
   #pl-head:hover .all, #pl-head[aria-expanded="true"] .all { color: var(--text); text-shadow: var(--u) var(--u) 0 var(--shadow); }
   #pl-head:focus-visible, #pl-list button:focus-visible { outline: var(--u) solid #f2c94c; outline-offset: var(--u); }
   #pl-body { order: 1; display: grid; gap: calc(3 * var(--u)); }
-  /* the list: a dark sunk well (like the old counter's wheels) so every name colour reads */
+  /* the list: a dark sunk well so every name colour reads */
   #pl-list { max-height: min(calc(220 * var(--u)), max(calc(60 * var(--u)), calc(100vh - 150 * var(--u) - 80px)));
              overflow-y: auto; box-sizing: border-box; background: #2e2828; padding: calc(2 * var(--u));
              border: solid; border-width: calc(2 * var(--u)) var(--u) var(--u) var(--u);
@@ -261,7 +251,7 @@
   #coords.copied { color: #ffff55; text-shadow: var(--u) var(--u) 0 #3f3f15; }   /* the game's yellow */
   /* finger-sized targets on touch screens and small ones; the text stays the same size */
   @media (hover: none), (max-width: 600px) {
-    :root { --line: max(36px, calc(27 * var(--u))); }
+    #pl-head { padding: 7px 0; }
     #pl-list button { min-height: 30px; }
     #pl-list h2 button.sort { min-height: 26px; padding: 0 8px; }
     /* 16 px: iPhones zoom the whole page into any smaller text box when it's tapped */
@@ -283,21 +273,19 @@
   <div class="row" id="turns">
     <button id="left" class="turn" title="Turn left" aria-label="Turn left"></button><span id="facing" title="The direction the view faces"></span><button id="right" class="turn" title="Turn right" aria-label="Turn right"></button>
   </div>
-  <!-- 3D or top-down, day or night (night only if beta_map.py drew it, --night): the pressed one is what's showing -->
-  <div class="row views" id="views">
-    <div class="pair" role="group" aria-label="View"><button id="v3d"></button><button id="v2d"></button></div>
-    <div class="pair" role="group" aria-label="Time of day" id="time"><button id="day"></button><button id="night"></button></div>
   </div>
 </div>
+<!-- 3D or top-down, and day or night (only if beta_map.py drew it, --night) -->
+<div id="views"><button id="view"></button><button id="time"></button></div>
 <!-- chat: chat.json next to players.json, if the server writes one -->
 <div id="chat" class="panel" hidden>
   <div id="ch-list" role="log" aria-label="Chat in the game (read only)"></div>
 </div>
-<div id="dock">
+<div id="bl">
 <!-- players: everyone who ever joined (map.json "everyone" from the world's player files, and playtime.json from
      livemap.lua), faces and colours (profiles.json), who's online and their stats (players.json from livemap.lua) -->
 <div id="players" class="panel" hidden>
-  <button id="pl-head" aria-expanded="false" aria-controls="pl-body" title="Everyone who has played here"><span class="on" id="pl-on"></span><span class="all">Players</span></button>
+  <button id="pl-head" aria-expanded="false" aria-controls="pl-body" title="Everyone who has played here"><span class="all">Players</span><span class="on" id="pl-on"></span></button>
   <div id="pl-body" hidden>
     <input id="pl-search" type="search" placeholder="Search" aria-label="Search players" autocomplete="off" spellcheck="false">
     <div id="pl-list"></div>
@@ -307,9 +295,6 @@
     </div>
   </div>
 </div>
-<!-- how many players have ever joined: everyone in the players list, or (no live players) beta_map.py's count of
-     the world's player files. With live players the counter goes in the players line -->
-<div id="visits" class="panel" hidden><span class="lbl">Visitors</span><span id="odo" role="img"></span></div>
 <div id="coords" class="panel">x –, z –</div>
 </div>
 <script src="leaflet.js"></script>
@@ -323,19 +308,6 @@
   // on the end of each address and browsers don't show old ones); older map.json: tiles/<id>
   const TILES = m.tiles || 'tiles/' + m.id, V = m.tiles ? '?v=' + encodeURIComponent(m.id) : '';
   if (m.title) document.getElementById('name').textContent = document.title = m.title;
-  // "Visitors": players who have ever joined, six digits, the leading zeros dimmed. Bottom left, above the
-  // coordinates; with live players, in the players line
-  if (m.live) document.getElementById('pl-head').append(document.getElementById('odo'));
-  function counter(n) {
-    const s = String(Math.max(0, Math.floor(n))).padStart(6, '0'), lead = s.search(/[1-9]|.$/);
-    const odo = document.getElementById('odo');
-    if (odo.dataset.n === s) return;
-    odo.dataset.n = s;
-    odo.replaceChildren(...[...s].map((c, i) => { const e = document.createElement('i'); e.textContent = c; if (i < lead) e.className = 'lead'; return e; }));
-    odo.setAttribute('aria-label', n + ' players have joined');
-    if (!m.live) { const vEl = document.getElementById('visits'); vEl.hidden = false; vEl.title = 'Players who have joined the server'; }
-  }
-  if (Number.isFinite(m.players)) counter(m.players);
   // when the world was last saved: map.json has it in UTC, shown in the viewer's own time zone
   // ("Map from ...": a date alone didn't say what it was. The time zone only where there's room for it.)
   const d = new Date(m.taken.replace(' ', 'T') + ':00Z'), roomy = innerWidth > 600;
@@ -366,7 +338,7 @@
   // from the south-east: block (x', z') at height y is a 4 px cube at screen x = 2(x' - z'), y = (x' + z') - 2y.
   // Heights come from the height tiles (red = top block's height, green = there's a column), so positions are exact.
   // Minimap: the same world top-down, north up, 1 px per block.
-  // Top-down view (the 2D button in the side panel): the minimap's pictures as the main view; the same size of block is
+  // Top-down view (the 3D / 2D button under the zoom buttons): the minimap's pictures as the main view; the same size of block is
   // 2 zoom levels further in (1 px per block at zoom 0, against a 4 px wide cube).
   const WORLDS = {
     overworld: { iso: 'iso', mini: 'flat', height: 'height', ground: 66 },
@@ -444,7 +416,7 @@
   let main = null, small = null, outline = null, marks = L.layerGroup().addTo(map);
   const prefs = {};                                     // remembered in this browser (below)
   // Night (only if beta_map.py drew it, --night): the Overworld at night, by the light the world saves with its blocks.
-  // The Day / Night buttons switch it, fading one picture into the other; remembered in this browser.
+  // The day / night button switches it, fading one picture into the other; remembered in this browser.
   const hasNight = w => w === 'overworld' && !!m.layers['iso0-night'] && !!m.layers['flat-night'];
   const isNight = () => !!prefs.night && hasNight(world);
   const mainName = () => isNight() ? (top ? 'flat-night' : WORLDS[world].iso + rot + '-night') : top ? WORLDS[world].mini : WORLDS[world].iso + rot;
@@ -500,21 +472,20 @@
   map.zoomControl._zoomOutButton.innerHTML = pixels(cells(bar));
   // the back button on a player's card: a blocky "<"
   const BACK = cells((x, y) => y > 1 && y < 9 && (d => d >= 0 && d < 2)(x - (2.5 + Math.abs(y - 5))));
-  // The side panel's buttons. The pressed one shows what's on screen; a button that can't be used right now is greyed
-  // out rather than hidden, so nothing moves: turning in top-down (it's always north up), day / night in the Nether.
+  // The buttons. World: the pressed one is the world on show. 3D / 2D and day / night: one button each, its icon what's
+  // on screen now, a click switches it. A button that can't be used right now is greyed out rather than hidden, so
+  // nothing moves: turning in top-down (it's always north up), day / night in the Nether.
   const $ = id => document.getElementById(id);
   const icon = (id, art, label) => { const b = $(id); b.innerHTML = pixels(art); b.title = label; b.setAttribute('aria-label', label); };
-  icon('v3d', CUBE, '3D view'); icon('v2d', GRID, 'Top-down view, north up');
-  icon('day', SUN, 'Day'); icon('night', MOON, 'Night');
   $('pl-back').innerHTML = pixels(BACK);
-  const anyNight = !!m.layers['iso0-night'] && !!m.layers['flat-night'];
-  $('time').style.visibility = anyNight ? '' : 'hidden';   // not drawn (no --night): no Day / Night (the row keeps its shape)
+  $('time').hidden = !(m.layers['iso0-night'] && m.layers['flat-night']);   // not drawn (no --night): no day / night
   const press = (id, on, off) => { const b = typeof id === 'string' ? $(id) : id; b.disabled = !!off; b.setAttribute('aria-pressed', !off && !!on); };
   function showButtons() {
     const hasTop = !!m.layers[WORLDS[world].mini];
     document.querySelectorAll('[data-world]').forEach(b => press(b, b.dataset.world === world, !m.layers[WORLDS[b.dataset.world].iso + '0']));
-    press('v3d', !top, !hasTop); press('v2d', top, !hasTop);
-    press('day', !isNight(), !hasNight(world)); press('night', isNight(), !hasNight(world));
+    icon('view', top ? GRID : CUBE, top ? 'Top-down view, north up. Click for 3D' : '3D view. Click for top-down');
+    icon('time', isNight() ? MOON : SUN, isNight() ? 'Night. Click for day' : hasNight(world) ? 'Day. Click for night' : 'Day (no night here)');
+    $('view').disabled = !hasTop; $('time').disabled = !hasNight(world);
     press('left', false, top); press('right', false, top);
     $('left').removeAttribute('aria-pressed'); $('right').removeAttribute('aria-pressed');
     $('facing').textContent = top ? 'N' : FACING[rot];
@@ -526,8 +497,7 @@
     small = fadeTo(mini, small, miniName(), { minZoom: m.minZoom - MINI_OUT, maxZoom: 2 });
     setVoid(); showButtons();
   }
-  $('day').onclick = () => setNight(false);
-  $('night').onclick = () => setNight(true);
+  $('time').onclick = () => setNight(!isNight());
   let target = null, targetLL = null;                   // where show() put the view, until the heights are in
   let last = null, soon = 0;
   const coords = document.getElementById('coords');
@@ -721,7 +691,7 @@
       (-(spots.length - i) * 0.06).toFixed(2) + 's"></u>').join('') + '</i>';
   })();
 
-  // ---- players (bottom left). Closed: "■ 3 online   Players 000156". Open, it grows upward into a list of everyone who
+  // ---- players (bottom left, above the coordinates). Closed: "Players  ■ 3 online". Open, it grows upward into a list of everyone who
   // ever joined: who's online first, then everyone else by play time, each with their skin's face and locator bar
   // colour. A name opens their card: first join, play time, last online, and for someone online this session's
   // stats (livemap.lua). Clicking someone online (in the list or on the map) also follows them: the view glides to
@@ -819,9 +789,6 @@
     onEl.textContent = liveOff ? 'Offline' : online.length + ' online';
     onEl.classList.toggle('off', liveOff); onEl.title = liveOff ? 'The server is offline' : '';
     panel.hidden = false;
-    if (ptime) {                                         // the counter: how many have ever joined
-      counter(Math.max(Object.keys(ptime).length, Number.isFinite(m.players) ? m.players : 0));
-    }
     if (body.hidden) return;
     if (carded) drawCard(); else drawList(online);
   }
@@ -989,9 +956,7 @@
   document.getElementById('left').onclick = () => show(world, ...center(), map.getZoom(), rot + 3);
   document.getElementById('right').onclick = () => show(world, ...center(), map.getZoom(), rot + 1);
   // 3D / top-down: the same spot and the same size of block
-  const setTop = t => { if (t !== top) show(world, ...center(), map.getZoom() + (top ? -TOP_ZOOM : TOP_ZOOM), rot, t); };
-  $('v3d').onclick = () => setTop(false);
-  $('v2d').onclick = () => setTop(true);
+  $('view').onclick = () => show(world, ...center(), map.getZoom() + (top ? -TOP_ZOOM : TOP_ZOOM), rot, !top);
 
   const followHash = () => { const f = /^#follow=(.+)$/.exec(location.hash); try { return f && decodeURIComponent(f[1]); } catch (e) { return null; } };
   const h = fromHash(), sp = m.spawn || [0, 0], fh = followHash();   // read before show() rewrites the address
@@ -1067,9 +1032,9 @@
   function placeChat() {
     const css = getComputedStyle(document.documentElement), px = v => parseFloat(css.getPropertyValue(v));
     const u = px('--u') || 2, margin = px('--margin') || 14, gap = px('--gap') || 8;
-    const s = $('side').getBoundingClientRect(), dock = $('dock').getBoundingClientRect();
-    const besideDock = innerWidth - margin - Math.min(220 * u, innerWidth - 2 * margin) >= dock.right + gap;
-    const bottom = besideDock ? margin : innerHeight - dock.top + gap;
+    const s = $('side').getBoundingClientRect(), co = $('bl').getBoundingClientRect();
+    const beside = innerWidth - margin - Math.min(220 * u, innerWidth - 2 * margin) >= co.right + gap;
+    const bottom = beside ? margin : innerHeight - co.top + gap;
     const top = s.bottom + gap;
     const room = innerHeight - bottom - top;
     chatEl.style.setProperty('--chat-bottom', bottom + 'px');
