@@ -171,8 +171,10 @@ account with that name, or Steve or Alex if there's none.
 - **Colours:** each block kind's colour is its texture's average, by its data value too (birch logs, sandstone slabs,
   ripe wheat). Grass and oak leaves take their biome's colour: Beta saves no biomes, so beta-map works them out from
   the world's seed exactly as the game does, every 4 blocks.
-- **Night (`--night`):** the world saves how much light reaches each block, from the sky and from torches, lava
-  and glowstone. At night, sky light is drawn as cool moonlight and block light as warm lamplight, whichever is
+- **Light:** the world saves how much light reaches each block, from the sky and from torches, lava and glowstone.
+  By day the Overworld is lit by it as in the game, never quite black: shade under trees, overhangs and roofs, dark
+  cave mouths and deep water, the shade a little cool and full sun a little warm. The Nether is drawn as it is.
+- **Night (`--night`):** at night, sky light is drawn as cool moonlight and block light as warm lamplight, whichever is
   brighter, so lit streets and windows glow and the open ground is dim blue.
 - **Four directions:** beta-map turns the world a quarter turn and draws it again, four times, for the turn buttons.
 - **Tiles:** the pictures are cut into squares of 512 x 512 pixels, with smaller copies for zooming out. The page

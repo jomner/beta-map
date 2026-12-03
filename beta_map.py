@@ -206,6 +206,14 @@ def night_f(lv):
     sky, blk = lv >> 4, lv & 15
     m = max(0, sky - 11) / 4.0; b = GAME[blk] if blk else 0
     return tuple(max(MOON[i] * m, b * WARM[i]) for i in range(3))
+# By day (the Overworld): the brighter of the sky's and the block light, on the game's curve, but never darker than
+# 0.3 (a map, not the game: caves stay readable); the shade a little cool, full sun a little warm.
+COOL, SUN = (-0.10, -0.03, 0.10), (1, 0.985, 0.95)
+def day_f(lv):
+    sky, blk = lv >> 4, lv & 15
+    l = sky if sky > blk else blk
+    g, t = 0.3 + 0.7 * GAME[l], 1 - GAME[l]
+    return tuple(g * (1 + t * COOL[i]) * (SUN[i] if sky == 15 else 1) for i in range(3))
 def scale3(c, f): return bytes(min(255, int(c[i] * f[i])) for i in range(3))
 def column_light(sky, blk, base):
     """sky << 4 | block light, per height, of the column at base."""
@@ -332,7 +340,7 @@ def draw_flat(path, nether=False, rx=0, rz=0, seed=None, night=False):
     bg = bg_for(nether)
     biomes = Biomes(seed) if seed is not None else None; cells = {}
     rgb = bytearray(bg * (T * T)); height = bytearray(T * T); water = bytearray(T * T); seen = bytearray(T * T)
-    toplit = bytearray(T * T)                          # (night) the light over each column's top block
+    toplit = bytearray(T * T)                          # the light over each column's top block
     top = top_nether if nether else top_overworld
     for i, blocks, meta, sky, blk in chunks(path):
         ox, oz = (i % 32) * 16, (i // 32) * 16
@@ -350,7 +358,7 @@ def draw_flat(path, nether=False, rx=0, rz=0, seed=None, night=False):
                 bij = cells.get((wx, wz)) if biomes else None
                 if biomes and bij is None: bij = cells[(wx, wz)] = biomes.lookup(wx, wz)
                 rgb[3 * p:3 * p + 3] = bytes(block_colour(col, meta, base, y, bij))
-                if night:
+                if not nether:
                     k = base + y + 1
                     toplit[p] = ((sky[k >> 1] >> (4 * (k & 1))) & 15) << 4 | ((blk[k >> 1] >> (4 * (k & 1))) & 15) if y < 127 else 0xF0
     # shading: a block higher than the one north of it is lit, lower is in shadow (water stays flat)
@@ -371,6 +379,9 @@ def draw_flat(path, nether=False, rx=0, rz=0, seed=None, night=False):
         nrgb = bytearray(bytes(BGS[2]) * (T * T))
         for p in range(T * T):
             if seen[p]: nrgb[3 * p:3 * p + 3] = scale3(rgb[3 * p:3 * p + 3], night_f(toplit[p]))
+    if not nether:                                     # by day: lit by the light over the top block too
+        for p in range(T * T):
+            if seen[p]: rgb[3 * p:3 * p + 3] = scale3(rgb[3 * p:3 * p + 3], day_f(toplit[p]))
     return rgb, hp, nrgb
 
 
@@ -451,14 +462,17 @@ def shade(c, f): return bytes(min(255, int(v * f)) for v in c)
 def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None, night=False):
     """(rgb, alpha, torches) of one region's picture in view k (region (rx, rz), unturned). alpha: 0 nothing drawn,
     255 solid, between: see-through (water or glass over nothing of this region; iso_compose blends those over the
-    regions behind), with rgb premultiplied by it. Nether: cut under the bedrock roof. night: lit as at night."""
+    regions behind), with rgb premultiplied by it. Nether: cut under the bedrock roof. night: lit as at night (the
+    Overworld by day: lit by the sky)."""
+    lighted = night or not nether                      # (the Nether saves no sky light: drawn as it is)
+    light_f = night_f if night else day_f
     rgb = bytearray(IW * IH * 3); mask = bytearray(IW * IH)
     wet = bytearray(IW * IH)                           # water pixels, and what was there before the water:
     under = bytearray(IW * IH * 3); under_a = bytearray(IW * IH)
     top = top_nether if nether else top_overworld
     biomes = Biomes(seed) if seed is not None else None
     cols = {}                                          # turned (lx, lz) -> [column bytes, codes, top, highest, world x, z]
-    light = {}                                         # (night) turned (lx, lz) -> its column_light
+    light = {}                                         # (lighted) turned (lx, lz) -> its column_light
     for i, blocks, meta, sky, blk in chunks(path):
         ox, oz = (i % 32) * 16, (i // 32) * 16
         for lx in range(16):
@@ -470,7 +484,7 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None, night=False):
                     up = y if nether else len(col.rstrip(b'\x00')) - 1   # torches, rails... above the top
                     n = turn_local(ox + lx, oz + lz, k)
                     cols[n] = [col, column_codes(col, meta, base), y, up, rx * T + ox + lx, rz * T + oz + lz]
-                    if night: light[n] = column_light(sky, blk, base)
+                    if lighted: light[n] = column_light(sky, blk, base)
     bij = {}                                           # biome of a column, worked out when it's needed
     def biome(c):
         key = (c[4] & ~3, c[5] & ~3)                   # (once per 4 x 4 columns, as the fast drawer)
@@ -487,7 +501,7 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None, night=False):
 
     tor = bytearray(IW * IH)                           # torch pixels, kept apart: TORCH code where a torch is the
                                                        # nearest thing, 0 elsewhere
-    sprite_f = None                                    # (night) the light on the small shape being drawn
+    sprite_f = None                                    # (lighted) the light on the small shape being drawn
     def put(q, c):                                     # one opaque pixel
         rgb[3 * q:3 * q + 3] = scale3(c, sprite_f) if sprite_f else c; mask[q] = 255; wet[q] = 0; tor[q] = 0
 
@@ -540,13 +554,13 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None, night=False):
         if c is None or y > min(127, c[3] + 1): return 0
         return c[1][y] if y >= kept_lo(n, c) else 0
     def lit(n, y):
-        """(night) The light at height y of the column at n, as the fast drawer keeps it: over what's kept is open
+        """(lighted) The light at height y of the column at n, as the fast drawer keeps it: over what's kept is open
         sky, under it dark."""
         c = cols.get(n)
         if c is None or y > min(127, c[3] + 1): return 0xF0
         return light[n][y] if y >= kept_lo(n, c) else 0
     def elit(n, y):
-        """(night) The light a face gets from the cell in front of it. Beta keeps no light inside slabs, stairs and
+        """(lighted) The light a face gets from the cell in front of it. Beta keeps no light inside slabs, stairs and
         farmland (and solid blocks): for a cell with a block and no light, the brightest around it (sky and block
         light each), from the cell over it and the four beside it."""
         v = lit(n, y)
@@ -576,14 +590,14 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None, night=False):
                 if b == 0: continue
                 p = ((lx + lz) - 2 * y + 254) * IW + X
                 if b in SMALL or b in FLOWERS:
-                    if night: sprite_f = night_f(elit((lx, lz), y))
+                    if lighted: sprite_f = light_f(elit((lx, lz), y))
                     sprite(b, p); sprite_f = None; continue
                 if b in ST: continue
                 open1 = y > h1 or k1[y] in CLEAR       # the +x side
                 open2 = y > h2 or k2[y] in CLEAR       # the +z side
                 water_rgb, side1, side2, glass_rgb = WATER_RGB, (34, 68, 170), (28, 56, 140), GLASS_RGB
-                if night and (b in WATER or b == 20):  # at night, water and glass are lit by the light over them
-                    f = night_f(elit((lx, lz), y + 1))
+                if lighted and (b in WATER or b == 20):   # water and glass: lit by the light over them
+                    f = light_f(elit((lx, lz), y + 1))
                     water_rgb, side1, side2, glass_rgb = (scale3(v, f) for v in (water_rgb, side1, side2, glass_rgb))
                 if b in WATER:
                     surface = not (y < 127 and col[y + 1] in WATER)
@@ -609,20 +623,20 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None, night=False):
                 top, side = (code_rgb(b, biome(c)),) * 2 if biomes and b in (2, 18) else (CODE_TOP[b], CODE_SIDE[b])
                 if b == 2 and y < 127 and codes[y + 1] == 78: side = CODE_SIDE[78]   # snowy grass: white sides
                 shaped = b in HALF or b in FLAT_ON or b in STAIRS
-                if night:                              # the top lit from above, each side by the block in front of it
+                if lighted:                            # the top lit from above, each side by the block in front of it
                     if shaped:                         # (too low to have a side of their own)
-                        ft = fl = fr = night_f(elit((lx, lz), y if b in FLAT_ON else y + 1))
+                        ft = fl = fr = light_f(elit((lx, lz), y if b in FLAT_ON else y + 1))
                     else:
-                        ft = night_f(elit((lx, lz), y + 1))
-                        fr = night_f(elit((lx + 1, lz), y) if f1 else elit((lx, lz), y + 1))
-                        fl = night_f(elit((lx, lz + 1), y) if f2 else elit((lx, lz), y + 1))
+                        ft = light_f(elit((lx, lz), y + 1))
+                        fr = light_f(elit((lx + 1, lz), y) if f1 else elit((lx, lz), y + 1))
+                        fl = light_f(elit((lx, lz + 1), y) if f2 else elit((lx, lz), y + 1))
                     nt, nl, nr = scale3(top, ft), scale3(shade(side, 0.70), fl), scale3(shade(side, 0.86), fr)
                 if shaped:
                     rows = HALF_LOOK if b in HALF else FLAT_LOOK if b in FLAT_ON else STAIR_LOOK[STAIR_VIEW[k][(b - C_WSTAIRS) & 3]]
-                    if night: shape(p, rows, nt, nl, nr)
+                    if lighted: shape(p, rows, nt, nl, nr)
                     else: shape(p, rows, bytes(top), shade(side, 0.70), shade(side, 0.86))
                     continue
-                t2, t4, s4 = (nt * 2, nt * 4, nl * 2 + nr * 2) if night else look(top, side)
+                t2, t4, s4 = (nt * 2, nt * 4, nl * 2 + nr * 2) if lighted else look(top, side)
                 q = p
                 rgb[3 * (p + 1):3 * (p + 3)] = t2; mask[p + 1:p + 3] = one2; wet[p + 1:p + 3] = zero2; tor[p + 1:p + 3] = zero2
                 p += IW; rgb[3 * p:3 * (p + 4)] = t4; mask[p:p + 4] = one4; wet[p:p + 4] = zero4; tor[p:p + 4] = zero4

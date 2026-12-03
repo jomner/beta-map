@@ -12,7 +12,8 @@
  * all get one green.
  * --night: the Overworld at night too (layers iso0-night..iso3-night and flat-night), lit by the light the world
  * saves with its blocks: moonlight where the sky is open, and torches, lava, glowstone... Turning it on or off draws
- * everything again.
+ * everything again. (By day the Overworld is lit by the same light: shade under trees, overhangs and roofs, dark
+ * caves.)
  *
  * STORE gets the tiles (STORE/<layer>/<zoom>/<x>_<y>.png, the same layers as beta_map.py) and keeps them between
  * runs; CACHE keeps each region's drawing cut into tile pieces, and a list of the region files it drew (size, time
@@ -56,8 +57,9 @@
 #define MKDIR(p) mkdir(p, 0755)
 #endif
 
-#define DRAW_VERSION "c8"   /* bump when the drawing or the cache changes: everything is redrawn (c6: block kinds,
-                               biome colours, slab and stair shapes, corner shadows; c8: night light by slabs and stairs) */
+#define DRAW_VERSION "c9"   /* bump when the drawing or the cache changes: everything is redrawn (c6: block kinds,
+                               biome colours, slab and stair shapes, corner shadows; c8: night light by slabs and stairs;
+                               c9: the day lit by the sky) */
 #define MAX_REGION 100000   /* region coordinates beyond this (the world border is at 58,594) are ignored */
 #define T 512
 #define IW 2048
@@ -74,6 +76,7 @@ static int png_level = 1;   /* (1, no PNG filter: measured on our tiles, the fas
 static const unsigned char BGS[3][3] = {{192, 216, 255}, {51, 8, 8}, {11, 12, 22}};
 static int NIGHT_ON;        /* --night: draw the night layers too */
 static int NIGHT;           /* drawing the night now */
+static int DAYLIT;          /* drawing the Overworld by day: lit by the sky (the Nether saves no sky light) */
 
 /* ------------------------------------------------------------------ small helpers */
 static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(stderr, "out of memory (%lu bytes)\n", (unsigned long)n); exit(2); } return p; }
@@ -415,11 +418,11 @@ static int level_arrays(const unsigned char *p, const unsigned char *e, const un
             int32_t len = (int32_t)be32(p);
             if (n == 6 && !memcmp(name, "Blocks", 6) && len == 32768 && e - p >= 4 + 32768) *blocks = p + 4;
             if (n == 4 && !memcmp(name, "Data", 4) && len == 16384 && e - p >= 4 + 16384) *data = p + 4;
-            if (NIGHT_ON && n == 8 && !memcmp(name, "SkyLight", 8) && len == 16384 && e - p >= 4 + 16384) *sky = p + 4;
-            if (NIGHT_ON && n == 10 && !memcmp(name, "BlockLight", 10) && len == 16384 && e - p >= 4 + 16384) *blk = p + 4;
+            if (n == 8 && !memcmp(name, "SkyLight", 8) && len == 16384 && e - p >= 4 + 16384) *sky = p + 4;
+            if (n == 10 && !memcmp(name, "BlockLight", 10) && len == 16384 && e - p >= 4 + 16384) *blk = p + 4;
         }
         if (skip(ct, &p, e, 1)) return -1;
-        if (level && *blocks && *data && (!NIGHT_ON || (*sky && *blk))) return 0;
+        if (level && *blocks && *data && *sky && *blk) return 0;
     }
 }
 
@@ -435,8 +438,8 @@ typedef struct {
     unsigned char *rows;                               /* KEEP_ROWS x 32 chunks x CHUNK_BYTES */
     unsigned char ok[KEEP_ROWS][32];
 } Reader;
-/* Blocks 32768 + Data 16384, and with --night SkyLight and BlockLight, 16384 each */
-#define CHUNK_BYTES (NIGHT_ON ? 32768 + 3 * 16384 : 32768 + 16384)
+/* Blocks 32768 + Data 16384, SkyLight and BlockLight 16384 each */
+#define CHUNK_BYTES (32768 + 3 * 16384)
 
 /* chunk i's Blocks and Data (and light), or -1 (missing or broken: it stays blank, as in beta_map.py). zlib data
  * (nearly all) is unpacked raw, past its 2-byte header: zlib's checksum costs a tenth of the whole run otherwise. */
@@ -537,10 +540,9 @@ static void row_read(Reader *r, int q, int nether, int rx, int rz, Columns *c, u
         r->ok[slot][cx] = 0;
         if (chunk(r, q * 32 + cx, &blocks, &data, &sky, &blk)) continue;
         memcpy(keep, blocks, 32768); memcpy(keep + 32768, data, 16384);
-        if (NIGHT_ON) {                                /* (none saved: open sky, no lamps) */
-            if (sky) memcpy(keep + 49152, sky, 16384); else memset(keep + 49152, 0xff, 16384);
-            if (blk) memcpy(keep + 65536, blk, 16384); else memset(keep + 65536, 0, 16384);
-        }
+        /* (no light saved: open sky, no lamps) */
+        if (sky) memcpy(keep + 49152, sky, 16384); else memset(keep + 49152, 0xff, 16384);
+        if (blk) memcpy(keep + 65536, blk, 16384); else memset(keep + 65536, 0, 16384);
         r->ok[slot][cx] = 1;
         blocks = keep; data = keep + 32768;
         int ox = cx * 16, oz = q * 16;
@@ -565,7 +567,7 @@ static void row_read(Reader *r, int q, int nether, int rx, int rz, Columns *c, u
             c->gr[idx] = g;
             hp[3 * idx] = y; hp[3 * idx + 1] = 255; c->water[idx] = WATER[col[y]];
             block_colour(col, data, base, y, c->col[idx].bi, c->col[idx].bj, flat + 3 * idx);
-            if (NIGHT_ON) c->toplit[idx] = y < 127 ? (unsigned char)(nibble(blocks + 49152, base + y + 1) << 4 | nibble(blocks + 65536, base + y + 1)) : 0xF0;
+            c->toplit[idx] = y < 127 ? (unsigned char)(nibble(blocks + 49152, base + y + 1) << 4 | nibble(blocks + 65536, base + y + 1)) : 0xF0;
         }
     }
     for (int z = q * 16; z < q * 16 + 16; z++) for (int x = 0; x < T; x++) {   /* the lowest ground along x */
@@ -604,12 +606,11 @@ static void row_codes(Reader *r, int q, Columns *c) {
             c->col[idx].lo = lo; c->col[idx].hi = hi;
             if (c->ncodes + n > c->capcodes) {
                 c->capcodes = (c->ncodes + n) * 2; c->codes = xrealloc(c->codes, c->capcodes);
-                if (NIGHT_ON) c->light = xrealloc(c->light, c->capcodes);
+                c->light = xrealloc(c->light, c->capcodes);
             }
             c->col[idx].off = (uint32_t)c->ncodes;
-            if (NIGHT_ON)
-                for (int y = lo; y <= hi; y++)
-                    c->light[c->ncodes + y - lo] = (unsigned char)(nibble(blocks + 49152, base + y) << 4 | nibble(blocks + 65536, base + y));
+            for (int y = lo; y <= hi; y++)
+                c->light[c->ncodes + y - lo] = (unsigned char)(nibble(blocks + 49152, base + y) << 4 | nibble(blocks + 65536, base + y));
             unsigned char *o = c->codes + c->ncodes; c->ncodes += n;
             for (int y = lo; y <= hi; y++) {
                 int b = col[y], code = b;
@@ -640,6 +641,15 @@ static void night_f(int lv, double *f) {
     double m = moon / 4.0, b = blk ? GAME[blk] : 0;
     for (int i = 0; i < 3; i++) { double a = MOON[i] * m, t = b * WARM[i]; f[i] = a > t ? a : t; }
 }
+/* By day: the brighter of the sky's and the block light, on the game's curve, but never darker than 0.3 (a map, not
+ * the game: caves stay readable); the shade a little cool, full sun a little warm */
+static void day_f(int lv, double *f) {
+    static const double COOL[3] = {-0.10, -0.03, 0.10}, SUN[3] = {1, 0.985, 0.95};
+    int sky = lv >> 4, blk = lv & 15, l = sky > blk ? sky : blk;
+    double g = 0.3 + 0.7 * GAME[l], t = 1 - GAME[l];
+    for (int i = 0; i < 3; i++) f[i] = g * (1 + t * COOL[i]) * (sky == 15 ? SUN[i] : 1);
+}
+static void light_f(int lv, double *f) { if (NIGHT) night_f(lv, f); else day_f(lv, f); }
 static void scale3(const unsigned char *c, const double *f, unsigned char *o) { for (int i = 0; i < 3; i++) o[i] = sat((int)(c[i] * f[i])); }
 /* the light at height y of a column: over what's kept of it is open sky, under it dark */
 static int lit_at(const Columns *c, int idx, int y) {
@@ -687,6 +697,11 @@ static void read_region(Reader *r, int nether, int rx, int rz, Columns *c, unsig
         for (int p = 0; p < T * T; p++) {
             if (!c->col[p].exists) { memcpy(nflat + 3 * p, BGS[2], 3); continue; }
             double f[3]; night_f(c->toplit[p], f); scale3(flat + 3 * p, f, nflat + 3 * p);
+        }
+    if (!nether)                                       /* by day: lit by the light over the top block too */
+        for (int p = 0; p < T * T; p++) {
+            if (!c->col[p].exists) continue;
+            double f[3]; day_f(c->toplit[p], f); scale3(flat + 3 * p, f, flat + 3 * p);
         }
 }
 
@@ -809,7 +824,7 @@ static void draw_strip(const Columns *c, int k) {
                 if (!b) continue;
                 int row = (lx + lz) - 2 * y + 254;
                 if (SMALL[b] || b == 37 || b == 38) {
-                    if (NIGHT) { night_f(elit(c, idx, y), SPRITE_F); SPRITE_LIT = 1; }
+                    if (NIGHT || DAYLIT) { light_f(elit(c, idx, y), SPRITE_F); SPRITE_LIT = 1; }
                     sprite(b, row, X); SPRITE_LIT = 0; continue;
                 }
                 if (ST[b]) continue;
@@ -818,8 +833,8 @@ static void draw_strip(const Columns *c, int k) {
                 /* at night, water and glass are lit by the light over them */
                 unsigned char WATER_RGB[3], SIDE1[3], SIDE2[3], GLASS_RGB[3];
                 const unsigned char *water_rgb = WATER0, *side1 = SIDE10, *side2 = SIDE20, *glass_rgb = GLASS0;
-                if (NIGHT && (WATER[b] || b == 20)) {
-                    double f[3]; night_f(elit(c, idx, y + 1), f);
+                if ((NIGHT || DAYLIT) && (WATER[b] || b == 20)) {
+                    double f[3]; light_f(elit(c, idx, y + 1), f);
                     scale3(WATER0, f, WATER_RGB); scale3(SIDE10, f, SIDE1); scale3(SIDE20, f, SIDE2); scale3(GLASS0, f, GLASS_RGB);
                     water_rgb = WATER_RGB; side1 = SIDE1; side2 = SIDE2; glass_rgb = GLASS_RGB;
                 }
@@ -853,14 +868,14 @@ static void draw_strip(const Columns *c, int k) {
                 }
                 if (b == 2 && code_at(c, idx, y + 1) == 78) { l = CODE_L[78]; r = CODE_R[78]; }   /* snowy grass: white sides */
                 unsigned char nt[3], nl[3], nr[3];
-                if (NIGHT) {                           /* the top lit from above, each side by the block in front of it */
+                if (NIGHT || DAYLIT) {                           /* the top lit from above, each side by the block in front of it */
                     double ft[3], fl[3], fr[3];
                     if (HALF[b] || FLAT_ON[b] || STAIRS[b]) {   /* (too low to have a side of their own) */
-                        night_f(elit(c, idx, FLAT_ON[b] ? y : y + 1), ft); memcpy(fl, ft, sizeof ft); memcpy(fr, ft, sizeof ft);
+                        light_f(elit(c, idx, FLAT_ON[b] ? y : y + 1), ft); memcpy(fl, ft, sizeof ft); memcpy(fr, ft, sizeof ft);
                     } else {
-                        night_f(elit(c, idx, y + 1), ft);
-                        night_f(e1 ? elit(c, i1, y) : elit(c, idx, y + 1), fr);
-                        night_f(e2 ? elit(c, i2, y) : elit(c, idx, y + 1), fl);
+                        light_f(elit(c, idx, y + 1), ft);
+                        light_f(e1 ? elit(c, i1, y) : elit(c, idx, y + 1), fr);
+                        light_f(e2 ? elit(c, i2, y) : elit(c, idx, y + 1), fl);
                     }
                     scale3(t, ft, nt); scale3(l, fl, nl); scale3(r, fr, nr); t = nt; l = nl; r = nr;
                 }
@@ -1474,9 +1489,9 @@ int main(int argc, char **argv) {
         for (int k = 0; k < views(g->w); k++) {        /* (4..7: the same views at night) */
             int rx, rz, X0, Y0; region_origin(g->rx, g->rz, k & 3, &rx, &rz, &X0, &Y0);
             Pieces ps = {0};
-            NIGHT = k >= 4;
+            NIGHT = k >= 4; DAYLIT = g->w == 0 && k < 4;
             for (int s = 0; s < 5; s++) { S.s0 = S0[s]; S.s1 = S1[s]; draw_strip(&c, k & 3); cut_strip(&ps, X0, Y0, tmp); }
-            NIGHT = 0;
+            NIGHT = 0; DAYLIT = 0;
             pieces_path(p, sizeof p, g, k);
             if (save_pieces(p, &ps)) { fprintf(stderr, "can't write %s\n", p); return 1; }
             free(ps.p); free(ps.data);
