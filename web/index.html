@@ -310,9 +310,9 @@
   const TILES = m.tiles || 'tiles/' + m.id, V = m.tiles ? '?v=' + encodeURIComponent(m.id) : '';
   if (m.title) document.getElementById('name').textContent = document.title = m.title;
   // when the world was last saved: map.json has it in UTC, shown in the viewer's own time zone
-  // ("Map from ...": a date alone didn't say what it was. The time zone only where there's room for it.)
+  // ("From ...": a date alone didn't say what it was. The time zone only where there's room for it.)
   const d = new Date(m.taken.replace(' ', 'T') + ':00Z'), roomy = innerWidth > 600;
-  document.getElementById('asof').textContent = (roomy ? 'Map from ' : 'Map: ') +
+  document.getElementById('asof').textContent = 'From ' +
     d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', ...(roomy ? { timeZoneName: 'short' } : {}) });
 
   // When the map is next redrawn (only with --every): map.json "next" is {"every": hours, "first": hours after
@@ -327,8 +327,7 @@
       else {
         const t = new Date(last + slot), mins = Math.ceil((t - now) / 60e3);
         const left = mins >= 60 ? Math.floor(mins / 60) + 'h ' + (mins % 60) + 'm' : mins + 'm';
-        nextEl.textContent = roomy ? 'Next update ' + t.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }) + ' (in ' + left + ')'
-          : 'Next update in ' + left;
+        nextEl.textContent = 'Next update in ' + left;
       }
       nextEl.hidden = false;
     };
