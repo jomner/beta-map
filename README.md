@@ -79,7 +79,7 @@ time nothing else wanted.
 | `--live URL` | The address of a `players.json` file, for live players (see below) |
 | `--no-player-count` | Don't read the world's `players` folder (with `--live`, it adds players from before you set up live players to the Players list) |
 | `--night` | Draw the Overworld at night too. The page then has a day / night button (under the 3D / 2D button) that fades between the two, and remembers the choice. About twice the drawing time, and the site gets about twice as big |
-| `--every HOURS` | If you draw the map on a schedule (cron, Task Scheduler): how many hours apart, 1, 2, 3, 4, 6, 8, 12 or 24. The page then shows "Next update 6:30 PM (in 2h 5m)" in each viewer's own time zone. Keep it the same as your schedule |
+| `--every HOURS` | If you draw the map on a schedule (cron, Task Scheduler): how many hours apart, 1, 2, 3, 4, 6, 8, 12 or 24. The page then shows "Next update in 2h 5m". Keep it the same as your schedule |
 | `--at HH:MM` | With `--every`: the time of one of the draws, in your computer's own time, like cron (default `00:00`). Example: cron `30 */6 * * *` is `--every 6 --at 00:30` |
 | `--cache DIR` | Where the drawings are kept between runs (default: the output folder's name plus `-cache`) |
 | `--png-level N` | Tile compression, 1 (fastest, the default) to 9 (smallest files, slower) |
