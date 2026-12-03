@@ -1,7 +1,7 @@
 # beta-map
 
 beta-map makes an isometric web map of a Minecraft Beta world. Every block is drawn as a 4-pixel cube, and you can
-turn the map to see it from all four directions. The button under the zoom buttons switches to a top-down view,
+turn the map to see it from all four directions. The 2D button under the minimap switches to a top-down view,
 north up (the minimap's pictures, so it costs nothing extra to draw).
 
 ![The map](screenshot.png)
@@ -77,8 +77,8 @@ time nothing else wanted.
 | `--places places.txt` | Named places on the map, one per line: `overworld 120 -340 My Castle` (or `nether`). A line that starts with `#` is a comment |
 | `--spawn X,Z` | Where the spawn marker goes, and where the map opens (default: the world's spawn point) |
 | `--live URL` | The address of a `players.json` file, for live players (see below) |
-| `--no-player-count` | Hide the "Visitors" counter (bottom right: how many players have ever joined, counted from the world's `players` folder) |
-| `--night` | Draw the Overworld at night too. The page then has a Night button (under the 2D / 3D button) that fades between day and night, and remembers the choice. About twice the drawing time, and the site gets about twice as big |
+| `--no-player-count` | Hide the "Visitors" counter (bottom left: how many players have ever joined, counted from the world's `players` folder) |
+| `--night` | Draw the Overworld at night too. The page then has Day and Night buttons (under the minimap) that fade between the two, and remember the choice. About twice the drawing time, and the site gets about twice as big |
 | `--every HOURS` | If you draw the map on a schedule (cron, Task Scheduler): how many hours apart, 1, 2, 3, 4, 6, 8, 12 or 24. The page then shows "Next update 6:30 PM (in 2h 5m)" in each viewer's own time zone. Keep it the same as your schedule |
 | `--at HH:MM` | With `--every`: the time of one of the draws, in your computer's own time, like cron (default `00:00`). Example: cron `30 */6 * * *` is `--every 6 --at 00:30` |
 | `--cache DIR` | Where the drawings are kept between runs (default: the output folder's name plus `-cache`) |
@@ -126,7 +126,7 @@ header. Then give its address to beta-map with `--live https://example.com/playe
 
 ### The Players panel
 
-The Players panel is at the bottom left (the "N online" line and the Visitors counter open it too). It lists
+The Players panel is at the bottom left, above the coordinates: click the "N online" line to open it. It lists
 everyone who has ever joined: who's online first, then everyone else by play time. Click a name to see that
 player's card. Click someone who is online to follow them. A link that ends in `#follow=Name` opens the map
 following that player.
