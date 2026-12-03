@@ -33,9 +33,10 @@
              minimap, world and turn; bottom left: the players and the coordinates; bottom right: the chat. */
           --margin: 14px; --gap: 8px;
           --bs: calc(20 * var(--u));       /* every button is this tall (and the square ones this wide) */
-          --side: calc(126 * var(--u)); }  /* the side panel (126: "Overworld" and "Nether" fit at equal widths) */
+          --side: calc(127 * var(--u)); }  /* the side panel (127: "Overworld" and "Nether" fit at equal widths, each
+                                              a whole number of units: 127 - 2 x 5 edge - 3 gap = 2 x 57) */
   /* small screens, and phones held sideways (wide but short): the smaller scale, finger-sized buttons */
-  @media (max-width: 600px), (max-height: 500px) { :root { --u: 1px; --bs: 32px; --side: 152px; } }
+  @media (max-width: 600px), (max-height: 500px) { :root { --u: 1px; --bs: 32px; --side: 153px; } }
   * { border-radius: 0 !important; }
   [hidden] { display: none !important; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
