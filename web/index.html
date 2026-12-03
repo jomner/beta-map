@@ -901,8 +901,11 @@
   // the minimap follows the main view and outlines what it shows. Both use one ground height for the whole view:
   // the average of the heights around the middle (5 x 5 spots 8 blocks apart), eased a little each time, so it
   // glides instead of jumping between a tower's top and the ground behind it as you pan.
-  let miniY = null;
+  // A zoom glides, as the main map's does (a zoom without it throws the pictures away and the minimap flashes); for
+  // the glide (Leaflet's: 0.25 s) the minimap is left alone, and catches up after.
+  let miniY = null, miniBusy = 0;
   function follow() {
+    if (performance.now() < miniBusy) return;
     const c = map.getCenter(), b = map.getBounds();
     let y = miniY == null ? WORLDS[world].ground : miniY;
     for (let pass = 0; pass < 2; pass++) {
@@ -916,7 +919,10 @@
     miniY = miniY == null ? y : miniY + (y - miniY) * 0.3;
     const [cx, cz] = guess(c, miniY);
     const pts = [b.getNorthWest(), b.getNorthEast(), b.getSouthEast(), b.getSouthWest()].map(p => flatLL(...guess(p, miniY)));
-    mini.setView(flatLL(cx, cz), Math.min(2, map.getZoom() - 3 - (top ? TOP_ZOOM : 0)), { animate: false });
+    const z = Math.min(2, map.getZoom() - 3 - (top ? TOP_ZOOM : 0));
+    const glide = z !== mini.getZoom();
+    mini.setView(flatLL(cx, cz), z, { animate: glide });
+    if (glide) { miniBusy = performance.now() + 300; setTimeout(() => { if (world) follow(); }, 320); }
     if (outline) outline.setLatLngs(pts);
     else outline = L.polygon(pts, { color: '#fff', weight: 1.5, fill: false, interactive: false }).addTo(mini);
   }
