@@ -545,6 +545,16 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None, night=False):
         c = cols.get(n)
         if c is None or y > min(127, c[3] + 1): return 0xF0
         return light[n][y] if y >= kept_lo(n, c) else 0
+    def elit(n, y):
+        """(night) The light a face gets from the cell in front of it. Beta keeps no light inside slabs, stairs and
+        farmland (and solid blocks): for a cell with a block and no light, the brightest around it (sky and block
+        light each), from the cell over it and the four beside it."""
+        v = lit(n, y)
+        c = cols.get(n)
+        if v or c is None or not (kept_lo(n, c) <= y <= min(127, c[3] + 1)) or not c[1][y]: return v
+        lx, lz = n
+        vs = (lit((lx, lz), y + 1), lit((lx - 1, lz), y), lit((lx + 1, lz), y), lit((lx, lz - 1), y), lit((lx, lz + 1), y))
+        return max(q >> 4 for q in vs) << 4 | max(q & 15 for q in vs)
     ST = SEE_THROUGH
     NEXT = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1))   # for the corner shadows
     for v in range(0, 1023):                           # back to front: x + z grows towards the viewer
@@ -566,14 +576,14 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None, night=False):
                 if b == 0: continue
                 p = ((lx + lz) - 2 * y + 254) * IW + X
                 if b in SMALL or b in FLOWERS:
-                    if night: sprite_f = night_f(lit((lx, lz), y))
+                    if night: sprite_f = night_f(elit((lx, lz), y))
                     sprite(b, p); sprite_f = None; continue
                 if b in ST: continue
                 open1 = y > h1 or k1[y] in CLEAR       # the +x side
                 open2 = y > h2 or k2[y] in CLEAR       # the +z side
                 water_rgb, side1, side2, glass_rgb = WATER_RGB, (34, 68, 170), (28, 56, 140), GLASS_RGB
                 if night and (b in WATER or b == 20):  # at night, water and glass are lit by the light over them
-                    f = night_f(lit((lx, lz), y + 1))
+                    f = night_f(elit((lx, lz), y + 1))
                     water_rgb, side1, side2, glass_rgb = (scale3(v, f) for v in (water_rgb, side1, side2, glass_rgb))
                 if b in WATER:
                     surface = not (y < 127 and col[y + 1] in WATER)
@@ -601,15 +611,11 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None, night=False):
                 shaped = b in HALF or b in FLAT_ON or b in STAIRS
                 if night:                              # the top lit from above, each side by the block in front of it
                     if shaped:                         # (too low to have a side of their own)
-                        ft = fl = fr = night_f(lit((lx, lz), y if b in FLAT_ON else y + 1))
+                        ft = fl = fr = night_f(elit((lx, lz), y if b in FLAT_ON else y + 1))
                     else:
-                        ft = night_f(lit((lx, lz), y + 1))
-                        # (a slab or farmland in front keeps no light of its own in Beta: then the light over it)
-                        l1 = lit((lx + 1, lz), y) if f1 else lit((lx, lz), y + 1)
-                        l2 = lit((lx, lz + 1), y) if f2 else lit((lx, lz), y + 1)
-                        if f1 and y <= h1 and k1[y] and not l1: l1 = lit((lx + 1, lz), y + 1)
-                        if f2 and y <= h2 and k2[y] and not l2: l2 = lit((lx, lz + 1), y + 1)
-                        fr, fl = night_f(l1), night_f(l2)
+                        ft = night_f(elit((lx, lz), y + 1))
+                        fr = night_f(elit((lx + 1, lz), y) if f1 else elit((lx, lz), y + 1))
+                        fl = night_f(elit((lx, lz + 1), y) if f2 else elit((lx, lz), y + 1))
                     nt, nl, nr = scale3(top, ft), scale3(shade(side, 0.70), fl), scale3(shade(side, 0.86), fr)
                 if shaped:
                     rows = HALF_LOOK if b in HALF else FLAT_LOOK if b in FLAT_ON else STAIR_LOOK[STAIR_VIEW[k][(b - C_WSTAIRS) & 3]]

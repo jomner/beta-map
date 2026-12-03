@@ -56,8 +56,8 @@
 #define MKDIR(p) mkdir(p, 0755)
 #endif
 
-#define DRAW_VERSION "c7"   /* bump when the drawing or the cache changes: everything is redrawn (c6: block kinds,
-                               biome colours, slab and stair shapes, corner shadows; c7: night sides facing slabs) */
+#define DRAW_VERSION "c8"   /* bump when the drawing or the cache changes: everything is redrawn (c6: block kinds,
+                               biome colours, slab and stair shapes, corner shadows; c8: night light by slabs and stairs) */
 #define MAX_REGION 100000   /* region coordinates beyond this (the world border is at 58,594) are ignored */
 #define T 512
 #define IW 2048
@@ -647,6 +647,19 @@ static int lit_at(const Columns *c, int idx, int y) {
     if (y < c->col[idx].lo) return 0;
     return c->light[c->col[idx].off + y - c->col[idx].lo];
 }
+static inline int code_at(const Columns *c, int idx, int y);
+/* the light a face gets from the cell in front of it. Beta keeps no light inside slabs, stairs and farmland (and solid
+ * blocks): for a cell with a block and no light, the brightest around it (sky and block light each), from the cell
+ * over it and the four beside it; a region's edge counts as open sky */
+static int elit(const Columns *c, int idx, int y) {
+    int v = lit_at(c, idx, y);
+    if (v || idx < 0 || !c->col[idx].exists || !code_at(c, idx, y)) return v;
+    int x = idx % T, z = idx / T, s = 0, b = 0;
+    int n[5] = {lit_at(c, idx, y + 1), x > 0 ? lit_at(c, idx - 1, y) : 0xF0, x < T - 1 ? lit_at(c, idx + 1, y) : 0xF0,
+                z > 0 ? lit_at(c, idx - T, y) : 0xF0, z < T - 1 ? lit_at(c, idx + T, y) : 0xF0};
+    for (int i = 0; i < 5; i++) { if (n[i] >> 4 > s) s = n[i] >> 4; if ((n[i] & 15) > b) b = n[i] & 15; }
+    return s << 4 | b;
+}
 
 /* nflat (--night, the Overworld): the top-down picture at night, or NULL */
 static void read_region(Reader *r, int nether, int rx, int rz, Columns *c, unsigned char *flat, unsigned char *hp, unsigned char *nflat) {
@@ -796,7 +809,7 @@ static void draw_strip(const Columns *c, int k) {
                 if (!b) continue;
                 int row = (lx + lz) - 2 * y + 254;
                 if (SMALL[b] || b == 37 || b == 38) {
-                    if (NIGHT) { night_f(lit_at(c, idx, y), SPRITE_F); SPRITE_LIT = 1; }
+                    if (NIGHT) { night_f(elit(c, idx, y), SPRITE_F); SPRITE_LIT = 1; }
                     sprite(b, row, X); SPRITE_LIT = 0; continue;
                 }
                 if (ST[b]) continue;
@@ -806,7 +819,7 @@ static void draw_strip(const Columns *c, int k) {
                 unsigned char WATER_RGB[3], SIDE1[3], SIDE2[3], GLASS_RGB[3];
                 const unsigned char *water_rgb = WATER0, *side1 = SIDE10, *side2 = SIDE20, *glass_rgb = GLASS0;
                 if (NIGHT && (WATER[b] || b == 20)) {
-                    double f[3]; night_f(lit_at(c, idx, y + 1), f);
+                    double f[3]; night_f(elit(c, idx, y + 1), f);
                     scale3(WATER0, f, WATER_RGB); scale3(SIDE10, f, SIDE1); scale3(SIDE20, f, SIDE2); scale3(GLASS0, f, GLASS_RGB);
                     water_rgb = WATER_RGB; side1 = SIDE1; side2 = SIDE2; glass_rgb = GLASS_RGB;
                 }
@@ -843,14 +856,11 @@ static void draw_strip(const Columns *c, int k) {
                 if (NIGHT) {                           /* the top lit from above, each side by the block in front of it */
                     double ft[3], fl[3], fr[3];
                     if (HALF[b] || FLAT_ON[b] || STAIRS[b]) {   /* (too low to have a side of their own) */
-                        night_f(lit_at(c, idx, FLAT_ON[b] ? y : y + 1), ft); memcpy(fl, ft, sizeof ft); memcpy(fr, ft, sizeof ft);
+                        night_f(elit(c, idx, FLAT_ON[b] ? y : y + 1), ft); memcpy(fl, ft, sizeof ft); memcpy(fr, ft, sizeof ft);
                     } else {
-                        night_f(lit_at(c, idx, y + 1), ft);
-                        /* (a slab or farmland in front keeps no light of its own in Beta: then the light over it) */
-                        int l1 = e1 ? lit_at(c, i1, y) : lit_at(c, idx, y + 1), l2 = e2 ? lit_at(c, i2, y) : lit_at(c, idx, y + 1);
-                        if (e1 && b1 && !l1) l1 = lit_at(c, i1, y + 1);
-                        if (e2 && b2 && !l2) l2 = lit_at(c, i2, y + 1);
-                        night_f(l1, fr); night_f(l2, fl);
+                        night_f(elit(c, idx, y + 1), ft);
+                        night_f(e1 ? elit(c, i1, y) : elit(c, idx, y + 1), fr);
+                        night_f(e2 ? elit(c, i2, y) : elit(c, idx, y + 1), fl);
                     }
                     scale3(t, ft, nt); scale3(l, fl, nl); scale3(r, fr, nr); t = nt; l = nl; r = nr;
                 }
