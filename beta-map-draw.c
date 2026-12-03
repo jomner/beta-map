@@ -6,7 +6,10 @@
  *   compilers (GCC 4 defaults to C89), and because in ISO C mode GCC doesn't fuse a multiply and an add into one
  *   rounding: fused, some see-through pixels come out 1 off from beta_map.py's. The pragmas below say the same.
  *
- *   beta-map-draw WORLD CACHE STORE [--png-level 0..9]
+ *   beta-map-draw WORLD CACHE STORE [--png-level 0..9] [--seed N]
+ *
+ * --seed: the world's seed (level.dat's RandomSeed), for grass and leaves in their biome's colour; without it they
+ * all get one green.
  *
  * STORE gets the tiles (STORE/<layer>/<zoom>/<x>_<y>.png, the same layers as beta_map.py) and keeps them between
  * runs; CACHE keeps each region's drawing cut into tile pieces, and a list of the region files it drew (size, time
@@ -50,8 +53,8 @@
 #define MKDIR(p) mkdir(p, 0755)
 #endif
 
-#define DRAW_VERSION "c5"   /* bump when the drawing or the cache changes: everything is redrawn (c5: pieces keep only
-                               each row's drawn part) */
+#define DRAW_VERSION "c6"   /* bump when the drawing or the cache changes: everything is redrawn (c6: block kinds,
+                               biome colours, slab and stair shapes, corner shadows) */
 #define MAX_REGION 100000   /* region coordinates beyond this (the world border is at 58,594) are ignored */
 #define T 512
 #define IW 2048
@@ -184,12 +187,42 @@ static const unsigned char WOOL[16][3] = {{222, 222, 222}, {234, 128, 56}, {190,
     {53, 70, 27}, {150, 52, 48}, {25, 22, 22}};
 static unsigned char ST[256], WATER[256], CLEAR[256], TREE[256], SMALL[256];
 /* What the drawing keeps per block is a code, not the id: ids over 96 (none in Beta) all draw alike, so they're 97;
- * wool is 128 + its colour; water is 9, or 100 + its depth (0..10) where it's a surface. The tables below cover both. */
+ * wool is 128 + its colour; water is 9, or 100 + its depth (0..10) where it's a surface; and the kinds that look
+ * different by their data value get their own codes from 144 (code_of). The tables below cover both. */
 #define C_OTHER 97
 #define C_SURF 100
 #define C_WOOL 128
+enum { C_SPRUCE_LOG = 144, C_BIRCH_LOG, C_PINE_LEAVES, C_BIRCH_LEAVES, C_SLAB /* + stone, sandstone, wood, cobble */,
+       C_WSTAIRS = C_SLAB + 4 /* + the way up: +x, -x, +z, -z */, C_CSTAIRS = C_WSTAIRS + 4, C_BED_FOOT = C_CSTAIRS + 4,
+       C_BED_HEAD, C_WHEAT /* + growth 0..7 */, C_WET_FARM = C_WHEAT + 8, C_TRAPDOOR };
 static unsigned char CODE_RGB[256][3], CODE_L[256][3], CODE_R[256][3];   /* a block's top, left and right side */
+static unsigned char HALF[256], STAIRS[256], FLAT_ON[256];   /* drawn half high; stairs; flat on the block under it */
 static void shade(const unsigned char *c, double f, unsigned char *o) { for (int i = 0; i < 3; i++) o[i] = sat((int)(c[i] * f)); }
+/* a block's code from its id and data value (4 bits) */
+static int code_of(int b, int m) {
+    switch (b) {
+    case 17: return (m & 3) == 1 ? C_SPRUCE_LOG : (m & 3) == 2 ? C_BIRCH_LOG : 17;
+    case 18: return (m & 3) == 1 ? C_PINE_LEAVES : (m & 3) == 2 ? C_BIRCH_LEAVES : 18;
+    case 35: return C_WOOL + m;
+    case 43: return (m & 3) == 1 ? 24 : (m & 3) == 2 ? 5 : (m & 3) == 3 ? 4 : 43;   /* double slabs: as the full block */
+    case 44: return C_SLAB + (m & 3);
+    case 53: return C_WSTAIRS + (m & 3);
+    case 67: return C_CSTAIRS + (m & 3);
+    case 26: return m & 8 ? C_BED_HEAD : C_BED_FOOT;
+    case 59: return C_WHEAT + (m & 7);
+    case 60: return m ? C_WET_FARM : 60;
+    case 96: return m & 4 ? 0 : C_TRAPDOOR;                  /* open: up against a wall, too thin to see */
+    default: return b > 96 ? C_OTHER : b;
+    }
+}
+
+/* Grass and oak leaves take their colour from the biome: the game's colour maps, as a blend of three corners (cold,
+ * dry, wet), fitted to them (within a few shades), times how dark the block's texture is (the rest of the colours
+ * are the textures' averages too). i, j as the game looks them up: (1 - temperature), (1 - rain * temperature), * 255. */
+static const int GRASS_C[3][3] = {{143, 178, 155}, {186, 184, 84}, {85, 202, 55}}, LEAF_C[3][3] = {{114, 158, 129}, {169, 165, 41}, {44, 188, 5}};
+static void biome_rgb(const int cn[3][3], int f, int i, int j, unsigned char *o) {
+    for (int k = 0; k < 3; k++) o[k] = (unsigned char)((i * cn[0][k] + (j - i) * cn[1][k] + (255 - j) * cn[2][k]) * f / 25500);
+}
 
 static void tables(void) {
     static const int col[][4] = {{1,125,125,125},{2,106,160,64},{3,134,96,67},{4,112,112,112},{5,180,144,90},{7,60,60,60},
@@ -214,13 +247,99 @@ static void tables(void) {
     static const int small[] = {66, 27, 28, 50, 75, 76, 85, 63, 68};
     for (size_t i = 0; i < sizeof small / sizeof small[0]; i++) SMALL[small[i]] = 1;
     for (int c = C_SURF; c <= C_SURF + 10; c++) WATER[c] = CLEAR[c] = 1;   /* (the codes; ids over 96 never get here) */
+    /* the kinds by data value: top and sides (log tops show the rings) */
+    static const int kinds[][7] = {{17, 155, 125, 77, 102, 81, 50}, {C_SPRUCE_LOG, 155, 125, 77, 60, 42, 24},
+        {C_BIRCH_LOG, 155, 125, 77, 207, 206, 201}, {C_PINE_LEAVES, 50, 79, 50, 50, 79, 50}, {C_BIRCH_LEAVES, 77, 100, 51, 77, 100, 51},
+        {C_SLAB, 165, 165, 165, 165, 165, 165}, {C_SLAB + 1, 216, 203, 155, 216, 203, 155}, {C_SLAB + 2, 180, 144, 90, 180, 144, 90},
+        {C_SLAB + 3, 112, 112, 112, 112, 112, 112}, {C_BED_FOOT, 143, 23, 23, 128, 45, 27}, {C_BED_HEAD, 175, 116, 117, 151, 102, 84},
+        {C_WET_FARM, 80, 52, 30, 80, 52, 30}, {C_TRAPDOOR, 127, 93, 46, 127, 93, 46}, {92, 229, 206, 207, 189, 142, 114}};
+    unsigned char top[256][3], side[256][3];
     for (int c = 0; c < 256; c++) {
         const unsigned char *rgb = c < 97 && HAS_COL[c] ? COL[c] : OTHER;
         if (c >= C_WOOL && c < C_WOOL + 16) rgb = WOOL[c - C_WOOL];
-        memcpy(CODE_RGB[c], rgb, 3); shade(rgb, 0.70, CODE_L[c]); shade(rgb, 0.86, CODE_R[c]);
+        memcpy(top[c], rgb, 3); memcpy(side[c], rgb, 3);
     }
+    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++)
+        for (int k = 0; k < 3; k++) { top[kinds[i][0]][k] = kinds[i][1 + k]; side[kinds[i][0]][k] = kinds[i][4 + k]; }
+    for (int d = 0; d < 4; d++) { memcpy(top[C_WSTAIRS + d], COL[53], 3); memcpy(side[C_WSTAIRS + d], COL[53], 3);
+                                  memcpy(top[C_CSTAIRS + d], COL[67], 3); memcpy(side[C_CSTAIRS + d], COL[67], 3); }
+    for (int s = 0; s < 8; s++) {                           /* wheat: green when it's planted, gold when it's ripe */
+        static const int a[3] = {72, 150, 40}, b[3] = {180, 165, 65};
+        for (int k = 0; k < 3; k++) top[C_WHEAT + s][k] = side[C_WHEAT + s][k] = (unsigned char)((a[k] * (7 - s) + b[k] * s) / 7);
+    }
+    for (int c = 0; c < 256; c++) { memcpy(CODE_RGB[c], top[c], 3); shade(side[c], 0.70, CODE_L[c]); shade(side[c], 0.86, CODE_R[c]); }
+    /* shapes: half high (slabs, beds, cake), stairs, flat (snow cover, a shut trapdoor). Not full blocks, so what's
+     * behind and under them shows (CLEAR) */
+    for (int c = C_SLAB; c < C_SLAB + 4; c++) HALF[c] = 1;
+    HALF[C_BED_FOOT] = HALF[C_BED_HEAD] = HALF[92] = 1;
+    for (int c = C_WSTAIRS; c < C_CSTAIRS + 4; c++) STAIRS[c] = 1;
+    FLAT_ON[78] = FLAT_ON[C_TRAPDOOR] = 1;
+    for (int c = 0; c < 256; c++) if (HALF[c] || STAIRS[c] || FLAT_ON[c]) CLEAR[c] = 1;
 }
 static const unsigned char *col_rgb(int id) { return id < 256 && HAS_COL[id] ? COL[id] : OTHER; }
+
+/* ------------------------------------------------------------------ biomes (grass and leaf colours) */
+/* Beta saves no biomes: the game works out each column's temperature and rainfall from the world seed (Beta 1.7.3's
+ * WorldChunkManager: three layers of simplex noise, each seeded with java.util.Random(seed * a constant)), the same
+ * on the server and in every client. This is that, to the last bit, so the colours match the game's. */
+typedef struct { uint64_t s; } JRand;
+static void jr_seed(JRand *r, int64_t seed) { r->s = ((uint64_t)seed ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1); }
+static int32_t jr_next(JRand *r, int bits) {
+    r->s = (r->s * 0x5DEECE66DULL + 0xBULL) & ((1ULL << 48) - 1);
+    return (int32_t)(uint32_t)(r->s >> (48 - bits));
+}
+static double jr_double(JRand *r) { int64_t a = jr_next(r, 26), b = jr_next(r, 27); return (double)((a << 27) + b) * (1.0 / (double)(1LL << 53)); }
+static int jr_int(JRand *r, int n) {
+    if ((n & -n) == n) return (int)(((int64_t)n * jr_next(r, 31)) >> 31);
+    for (;;) { int32_t bits = jr_next(r, 31), val = bits % n; if ((int64_t)bits - val + (n - 1) <= INT32_MAX) return val; }
+}
+typedef struct { int p[512]; double ox, oy; } Simplex;
+typedef struct { Simplex o[4]; int n; } Octaves;
+static void simplex_init(Simplex *s, JRand *r) {
+    s->ox = jr_double(r) * 256; s->oy = jr_double(r) * 256; (void)jr_double(r);   /* (a third offset, unused in 2D) */
+    for (int i = 0; i < 256; i++) s->p[i] = i;
+    for (int i = 0; i < 256; i++) { int j = jr_int(r, 256 - i) + i, t = s->p[i]; s->p[i] = s->p[j]; s->p[j] = t; s->p[i + 256] = s->p[i]; }
+}
+static int jfloor(double v) { return v > 0 ? (int)v : (int)v - 1; }      /* the game's own (one off at whole negatives) */
+static const int GRAD[12][2] = {{1, 1}, {-1, 1}, {1, -1}, {-1, -1}, {1, 0}, {-1, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}, {0, 1}, {0, -1}};
+static double simplex(const Simplex *s, double x, double y) {
+    static double F = 0, G = 0;
+    if (F == 0) { F = 0.5 * (sqrt(3.0) - 1.0); G = (3.0 - sqrt(3.0)) / 6.0; }
+    x += s->ox; y += s->oy;
+    double t = (x + y) * F; int i = jfloor(x + t), j = jfloor(y + t);
+    double u = (i + j) * G, x0 = x - (i - u), y0 = y - (j - u);
+    int i1 = x0 > y0, j1 = !i1;
+    double x1 = x0 - i1 + G, y1 = y0 - j1 + G, x2 = x0 - 1.0 + 2.0 * G, y2 = y0 - 1.0 + 2.0 * G;
+    int ii = i & 255, jj = j & 255;
+    int g0 = s->p[ii + s->p[jj]] % 12, g1 = s->p[ii + i1 + s->p[jj + j1]] % 12, g2 = s->p[ii + 1 + s->p[jj + 1]] % 12;
+    double n0 = 0, n1 = 0, n2 = 0, a;
+    a = 0.5 - x0 * x0 - y0 * y0; if (a >= 0) { a *= a; n0 = a * a * (GRAD[g0][0] * x0 + GRAD[g0][1] * y0); }
+    a = 0.5 - x1 * x1 - y1 * y1; if (a >= 0) { a *= a; n1 = a * a * (GRAD[g1][0] * x1 + GRAD[g1][1] * y1); }
+    a = 0.5 - x2 * x2 - y2 * y2; if (a >= 0) { a *= a; n2 = a * a * (GRAD[g2][0] * x2 + GRAD[g2][1] * y2); }
+    return 70.0 * (n0 + n1 + n2);
+}
+static void octaves_init(Octaves *o, int64_t seed, int n) { JRand r; jr_seed(&r, seed); o->n = n; for (int i = 0; i < n; i++) simplex_init(&o->o[i], &r); }
+static double octaves(const Octaves *o, double x, double z, double sx, double sz, double fm) {
+    sx /= 1.5; sz /= 1.5;
+    double v = 0, f = 1, am = 1;
+    for (int i = 0; i < o->n; i++) { v += simplex(&o->o[i], x * (sx * f), z * (sz * f)) * (0.55 / am); f *= fm; am *= 0.5; }
+    return v;
+}
+static Octaves B_T, B_R, B_N; static int have_seed;
+static void biome_init(int64_t seed) {
+    octaves_init(&B_T, (int64_t)((uint64_t)seed * 9871ULL), 4); octaves_init(&B_R, (int64_t)((uint64_t)seed * 39811ULL), 4);
+    octaves_init(&B_N, (int64_t)((uint64_t)seed * 543321ULL), 2); have_seed = 1;
+}
+static void biome_at(int x, int z, double *temp, double *rain) {
+    double t = octaves(&B_T, x, z, 0.02500000037252903, 0.02500000037252903, 0.25);
+    double r = octaves(&B_R, x, z, 0.05000000074505806, 0.05000000074505806, 0.3333333333333333);
+    double n = octaves(&B_N, x, z, 0.25, 0.25, 0.5882352941176471);
+    double d0 = n * 1.1 + 0.5;
+    double d3 = (t * 0.15 + 0.7) * (1.0 - 0.01) + d0 * 0.01;
+    double d4 = (r * 0.15 + 0.5) * (1.0 - 0.002) + d0 * 0.002;
+    d3 = 1.0 - (1.0 - d3) * (1.0 - d3);
+    *temp = d3 < 0 ? 0 : d3 > 1 ? 1 : d3; *rain = d4 < 0 ? 0 : d4 > 1 ? 1 : d4;
+}
 
 /* ------------------------------------------------------------------ NBT: just Level.Blocks and Level.Data */
 static int skip(int t, const unsigned char **pp, const unsigned char *e, int depth) {
@@ -357,6 +476,7 @@ typedef struct {                                    /* (together: drawing a colu
     unsigned char exists, h, up, start, lo, hi;      /* top block, highest drawn, where drawing starts, lowest and
                                                         highest kept (one over the highest drawn: the Nether's top can
                                                         be under solid rock, when the roof has no air under it) */
+    unsigned char bi, bj;                            /* its biome, as the colour maps look it up (biome_rgb) */
 } Col;
 typedef struct {
     Col *col; unsigned char *codes; size_t ncodes, capcodes;
@@ -373,8 +493,15 @@ static int top_of(const unsigned char *col, int nether, int *hy_out) {
     return y;
 }
 
+/* the top colour of a code, in a column with biome (bi, bj): grass and oak leaves by the biome, with a seed */
+static void code_rgb(int code, int bi, int bj, unsigned char *out) {
+    if (have_seed && code == 2) biome_rgb(GRASS_C, 80, bi, bj, out);
+    else if (have_seed && code == 18) biome_rgb(LEAF_C, 60, bi, bj, out);
+    else memcpy(out, CODE_RGB[code], 3);
+}
+static int nibble(const unsigned char *data, int k) { return (data[k >> 1] >> (4 * (k & 1))) & 15; }
 /* the top-down picture of a column's top block (beta_map.py's block_colour) */
-static void block_colour(const unsigned char *col, const unsigned char *data, int base, int y, unsigned char *out) {
+static void block_colour(const unsigned char *col, const unsigned char *data, int base, int y, int bi, int bj, unsigned char *out) {
     int b = col[y];
     if (WATER[b]) {
         int d = y;
@@ -384,12 +511,12 @@ static void block_colour(const unsigned char *col, const unsigned char *data, in
         for (int i = 0; i < 3; i++) out[i] = (unsigned char)(int)(w[i] * f + under[i] * (1 - f));
         return;
     }
-    if (b == 35) { int k = base + y; memcpy(out, WOOL[(data[k >> 1] >> (4 * (k & 1))) & 15], 3); return; }
-    memcpy(out, col_rgb(b), 3);
+    int code = code_of(b, nibble(data, base + y));
+    if (code) code_rgb(code, bi, bj, out); else memcpy(out, col_rgb(b), 3);
 }
 
 /* chunk row q: unpack its chunks into their slot; tops, ground, the top-down picture and heights */
-static void row_read(Reader *r, int q, int nether, Columns *c, unsigned char *flat, unsigned char *hp) {
+static void row_read(Reader *r, int q, int nether, int rx, int rz, Columns *c, unsigned char *flat, unsigned char *hp) {
     int slot = q % KEEP_ROWS;
     for (int cx = 0; cx < 32; cx++) {
         const unsigned char *blocks, *data;
@@ -403,6 +530,16 @@ static void row_read(Reader *r, int q, int nether, Columns *c, unsigned char *fl
         for (int lx = 0; lx < 16; lx++) for (int lz = 0; lz < 16; lz++) {
             int base = lx * 2048 + lz * 128, hy, idx = (oz + lz) * T + ox + lx;
             const unsigned char *col = blocks + base;
+            /* the biome, worked out once per 4 x 4 columns, at its corner (done first in this order): it changes over
+             * tens of blocks, and a shade's step every block or two would only make the pictures bigger */
+            if (have_seed && !(lx & 3) && !(lz & 3)) {
+                double t, w; biome_at(rx * T + ox + lx, rz * T + oz + lz, &t, &w);
+                c->col[idx].bi = (unsigned char)((int)((1.0 - t) * 255.0) / 16 * 16);   /* in steps of 16: no visible */
+                c->col[idx].bj = (unsigned char)((int)((1.0 - w * t) * 255.0) / 16 * 16);   /* bands, smaller pictures */
+            } else if (have_seed) {
+                int k0 = (oz + (lz & ~3)) * T + ox + (lx & ~3);
+                c->col[idx].bi = c->col[k0].bi; c->col[idx].bj = c->col[k0].bj;
+            }
             int y = top_of(col, nether, &hy);
             if (y < 0) continue;
             c->col[idx].exists = 1; c->col[idx].h = y; c->col[idx].up = nether ? y : hy;
@@ -410,7 +547,7 @@ static void row_read(Reader *r, int q, int nether, Columns *c, unsigned char *fl
             while (g > 0 && (CLEAR[col[g]] || TREE[col[g]])) g--;
             c->gr[idx] = g;
             hp[3 * idx] = y; hp[3 * idx + 1] = 255; c->water[idx] = WATER[col[y]];
-            block_colour(col, data, base, y, flat + 3 * idx);
+            block_colour(col, data, base, y, c->col[idx].bi, c->col[idx].bj, flat + 3 * idx);
         }
     }
     for (int z = q * 16; z < q * 16 + 16; z++) for (int x = 0; x < T; x++) {   /* the lowest ground along x */
@@ -458,22 +595,21 @@ static void row_codes(Reader *r, int q, Columns *c) {
                         while (d > 0 && WATER[col[d]]) d--;
                         code = C_SURF + imin(y - d, 10);
                     } else code = 9;
-                } else if (b == 35) { int k = base + y; code = C_WOOL + ((data[k >> 1] >> (4 * (k & 1))) & 15); }
-                else if (b > 96) code = C_OTHER;
+                } else code = code_of(b, nibble(data, base + y));
                 o[y - lo] = code;
             }
         }
     }
 }
 
-static void read_region(Reader *r, int nether, Columns *c, unsigned char *flat, unsigned char *hp) {
+static void read_region(Reader *r, int nether, int rx, int rz, Columns *c, unsigned char *flat, unsigned char *hp) {
     memset(c->col, 0, T * T * sizeof(Col)); memset(c->gr, INF, T * T); memset(c->water, 0, T * T);
     const unsigned char *BG = BGS[nether ? 1 : 0];
     for (int i = 0; i < T * T; i++) memcpy(flat + 3 * i, BG, 3);
     memset(hp, 0, 3 * T * T);
     c->ncodes = 0;
     for (int step = 0; step < 32 + 2; step++) {
-        if (step < 32) row_read(r, step, nether, c, flat, hp);
+        if (step < 32) row_read(r, step, nether, rx, rz, c, flat, hp);
         if (step >= 1 && step - 1 < 32) row_start(step - 1, c);
         if (step >= 2) row_codes(r, step - 2, c);
     }
@@ -525,6 +661,21 @@ static inline void blend(int row, int x, const unsigned char *c, double a, int w
     for (int i = 0; i < 3; i++) S.rgb[3 * q + i] = (unsigned char)(int)(c[i] * a + p0[i] * (1 - a));
     double m = nearbyint(255 * a + a0 * (1 - a));   /* Python's round(): halves to even */
     S.mask[q] = m > 255 ? 255 : (unsigned char)(int)m; S.tor[q] = 0;
+}
+/* a 4 x 4 picture of a block from four rows: T top, L left side, R right side, . nothing */
+static void shape(int row, int X, const char *r0, const char *r1, const char *r2, const char *r3,
+                  const unsigned char *t, const unsigned char *l, const unsigned char *r) {
+    const char *rows[4] = {r0, r1, r2, r3};
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+        char ch = rows[y][x];
+        if (ch != '.') put(row + y, X + x, ch == 'T' ? t : ch == 'L' ? l : r);
+    }
+}
+static const double AO[4] = {1, 0.84, 0.72, 0.62};      /* a top pixel's shade by how many solid blocks touch it */
+static void darken(int row, int x, double f) {
+    if (x < S.s0 || x >= S.s1) return;
+    unsigned char *o = S.rgb + 3 * (row * SW + x - S.s0);
+    for (int i = 0; i < 3; i++) o[i] = (unsigned char)(int)(o[i] * f);
 }
 static void torch(int row, int x, int v) { if (x >= S.s0 && x < S.s1) S.tor[row * SW + x - S.s0] = v; }
 
@@ -616,7 +767,42 @@ static void draw_strip(const Columns *c, int k) {
                     blend(row + 2, X + 2, g9, 0.38, 0); blend(row + 2, X + 3, g9, 0.38, 0); blend(row + 3, X + 2, g9, 0.38, 0); blend(row + 3, X + 3, g9, 0.38, 0);
                     continue;
                 }
-                cube(row, X, CODE_RGB[b], CODE_L[b], CODE_R[b]);
+                const unsigned char *t = CODE_RGB[b], *l = CODE_L[b], *r = CODE_R[b];
+                unsigned char bt[3], bl[3], br[3];
+                if (have_seed && (b == 2 || b == 18)) {   /* grass, oak leaves: the biome's colour */
+                    code_rgb(b, c->col[idx].bi, c->col[idx].bj, bt); shade(bt, 0.70, bl); shade(bt, 0.86, br);
+                    t = bt; l = bl; r = br;
+                }
+                if (b == 2 && code_at(c, idx, y + 1) == 78) { l = CODE_L[78]; r = CODE_R[78]; }   /* snowy grass: white sides */
+                if (HALF[b]) { shape(row, X, "....", ".TT.", "TTTT", "LLRR", t, l, r); continue; }
+                if (FLAT_ON[b]) { shape(row, X, "....", "....", ".TT.", "TTTT", t, l, r); continue; }
+                if (STAIRS[b]) {                       /* the high half's side, turned for this view */
+                    static const unsigned char VIEW[4][4] = {{0, 1, 2, 3}, {2, 3, 1, 0}, {1, 0, 3, 2}, {3, 2, 0, 1}};
+                    static const char *ST4[4][4] = {{"..T.", ".TTT", "TTRR", "LLRR"}, {".T..", "TTR.", "LLTT", "LLRR"},
+                                                    {".T..", "TTT.", "LLTT", "LLRR"}, {"..T.", ".LTT", "TTRR", "LLRR"}};
+                    const char *const *p = ST4[VIEW[k][(b - C_WSTAIRS) & 3]];
+                    shape(row, X, p[0], p[1], p[2], p[3], t, l, r); continue;
+                }
+                cube(row, X, t, l, r);
+                /* corner shadows: the top darker along the sides where a solid block stands one higher next to it
+                 * (not when the block on top hides it: that covers the whole top) */
+                if (y < 127 && !CLEAR[code_at(c, idx, y + 1)]) continue;
+                int sol[8];                            /* -x, +x, -z, +z, then -x-z, +x-z, -x+z, +x+z (this view's) */
+                static const signed char DX[8] = {-1, 1, 0, 0, -1, 1, -1, 1}, DZ[8] = {0, 0, -1, 1, -1, -1, 1, 1};
+                for (int n = 0; n < 8; n++) {
+                    int ax = lx + DX[n], az = lz + DZ[n];
+                    sol[n] = 0;
+                    if (ax < 0 || ax > 511 || az < 0 || az > 511) continue;
+                    int j = orig_of(ax, az, k);
+                    if (!c->col[j].exists || y + 1 > c->col[j].hi) continue;
+                    int a = code_at(c, j, y + 1);
+                    sol[n] = a && !CLEAR[a];
+                }
+                if (sol[0] | sol[1] | sol[2] | sol[3] | sol[4] | sol[5] | sol[6] | sol[7]) {
+                    int cnt[6] = {sol[0] + sol[4], sol[2] + sol[4], sol[0] + sol[3] + sol[6], sol[3] + sol[7], sol[1] + sol[7], sol[2] + sol[1] + sol[5]};
+                    static const signed char PR[6] = {0, 0, 1, 1, 1, 1}, PC[6] = {1, 2, 0, 1, 2, 3};
+                    for (int n = 0; n < 6; n++) if (cnt[n]) darken(row + PR[n], X + PC[n], AO[cnt[n]]);
+                }
             }
         }
     }
@@ -1072,8 +1258,11 @@ static void first_line(const char *path, char *out, size_t n) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "usage: beta-map-draw WORLD CACHE STORE [--png-level 0..9]\n(run by beta_map.py)\n"); return 1; }
-    for (int i = 4; i + 1 < argc; i++) if (!strcmp(argv[i], "--png-level")) png_level = atoi(argv[++i]);
+    if (argc < 4) { fprintf(stderr, "usage: beta-map-draw WORLD CACHE STORE [--png-level 0..9] [--seed N]\n(run by beta_map.py)\n"); return 1; }
+    for (int i = 4; i + 1 < argc; i++) {
+        if (!strcmp(argv[i], "--png-level")) png_level = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--seed")) biome_init(strtoll(argv[++i], NULL, 10));   /* the world's: biome colours */
+    }
     if (png_level < 0 || png_level > 9) png_level = 1;
     tables();
     snprintf(CACHE, sizeof CACHE, "%s", argv[2]); snprintf(STORE, sizeof STORE, "%s", argv[3]);
@@ -1167,7 +1356,7 @@ int main(int argc, char **argv) {
         if (g->dirty == CHECK && h == g->hash && drawn_before) { g->dirty = KEEP; fclose(rd.f); rd.f = NULL; done++; continue; }
         g->hash = h; g->dirty = DRAW;
         printf("  drawing %s r.%d.%d (%d/%d)\n", WNAME[g->w], g->rx, g->rz, ++done, todo); fflush(stdout);
-        read_region(&rd, g->w == 1, &c, flat, hp);
+        read_region(&rd, g->w == 1, g->rx, g->rz, &c, flat, hp);
         fclose(rd.f); rd.f = NULL;
         tile_write(FLAT[g->w], 0, g->rx, g->rz, flat, 0);
         tile_write(HEIGHT[g->w], 0, g->rx, g->rz, hp, 0);

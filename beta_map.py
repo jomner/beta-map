@@ -20,7 +20,8 @@ import argparse, datetime, glob, gzip, hashlib, io, json, multiprocessing, os, r
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, 'web')
-VERSION = '2'                                       # bump when the drawing changes: the cache is redrawn (2: fog)
+VERSION = '3'                                       # bump when the drawing changes: the cache is redrawn (3: block kinds,
+                                                    # biome colours, slab and stair shapes, corner shadows)
 T, MIN_ZOOM = 512, -4
 # Where there's no world: the game's own fog colour (Beta 1.7.3: Overworld daytime fog 0.753, 0.847, 1.0; Nether
 # 0.2, 0.03, 0.03), as in beta-map-draw.c. Nether layers are the ones with "nether" in their name.
@@ -51,6 +52,144 @@ OTHER = (150, 150, 150)
 # drawn as what's under them in the top-down pictures: too small to see from above
 SEE_THROUGH = bytes(sorted({0, 6, 27, 28, 31, 32, 37, 38, 39, 40, 50, 51, 55, 63, 65, 66, 68, 69, 70, 72, 75, 76, 77}))
 WATER = (8, 9)
+
+# What the drawing works with per block is a code, not the id: ids over 96 (none in Beta) all draw alike, so they're
+# 97; wool is 128 + its colour; the kinds that look different by their data value get their own codes from 144.
+C_OTHER, C_WOOL = 97, 128
+C_SPRUCE_LOG, C_BIRCH_LOG, C_PINE_LEAVES, C_BIRCH_LEAVES, C_SLAB = 144, 145, 146, 147, 148   # slab: + stone, sandstone, wood, cobble
+C_WSTAIRS, C_CSTAIRS = 152, 156                     # + the way up: +x, -x, +z, -z
+C_BED_FOOT, C_BED_HEAD, C_WHEAT, C_WET_FARM, C_TRAPDOOR = 160, 161, 162, 170, 171   # wheat: + growth 0..7
+NEEDS_DATA = {17, 18, 35, 43, 44, 53, 67, 26, 59, 60, 96}
+
+
+def code_of(b, m):
+    """A block's code from its id and data value (4 bits)."""
+    if b == 17: return C_SPRUCE_LOG if m & 3 == 1 else C_BIRCH_LOG if m & 3 == 2 else 17
+    if b == 18: return C_PINE_LEAVES if m & 3 == 1 else C_BIRCH_LEAVES if m & 3 == 2 else 18
+    if b == 35: return C_WOOL + m
+    if b == 43: return {1: 24, 2: 5, 3: 4}.get(m & 3, 43)   # double slabs: as the full block
+    if b == 44: return C_SLAB + (m & 3)
+    if b == 53: return C_WSTAIRS + (m & 3)
+    if b == 67: return C_CSTAIRS + (m & 3)
+    if b == 26: return C_BED_HEAD if m & 8 else C_BED_FOOT
+    if b == 59: return C_WHEAT + (m & 7)
+    if b == 60: return C_WET_FARM if m else 60
+    if b == 96: return 0 if m & 4 else C_TRAPDOOR          # open: up against a wall, too thin to see
+    return C_OTHER if b > 96 else b
+
+
+PLAIN = bytes(b if b <= 96 else C_OTHER for b in range(256))
+def column_codes(col, data, base):
+    """The codes of one column (col: its 128 ids)."""
+    out = bytearray(col.translate(PLAIN))
+    for b in NEEDS_DATA.intersection(col):
+        y = col.find(b)
+        while y != -1:
+            k = base + y; out[y] = code_of(b, (data[k >> 1] >> (4 * (k & 1))) & 15); y = col.find(b, y + 1)
+    return out
+
+
+def code_looks():
+    """(top, side) colour of every code. Log tops show the rings."""
+    top = [COL.get(c, OTHER) if c < 97 else OTHER for c in range(256)]
+    for i, w in enumerate(WOOL): top[C_WOOL + i] = w
+    side = list(top)
+    kinds = {17: ((155, 125, 77), (102, 81, 50)), C_SPRUCE_LOG: ((155, 125, 77), (60, 42, 24)),
+             C_BIRCH_LOG: ((155, 125, 77), (207, 206, 201)), C_PINE_LEAVES: ((50, 79, 50),) * 2, C_BIRCH_LEAVES: ((77, 100, 51),) * 2,
+             C_SLAB: ((165, 165, 165),) * 2, C_SLAB + 1: ((216, 203, 155),) * 2, C_SLAB + 2: ((180, 144, 90),) * 2,
+             C_SLAB + 3: ((112, 112, 112),) * 2, C_BED_FOOT: ((143, 23, 23), (128, 45, 27)), C_BED_HEAD: ((175, 116, 117), (151, 102, 84)),
+             C_WET_FARM: ((80, 52, 30),) * 2, C_TRAPDOOR: ((127, 93, 46),) * 2, 92: ((229, 206, 207), (189, 142, 114))}
+    for d in range(4): kinds[C_WSTAIRS + d] = (COL[53],) * 2; kinds[C_CSTAIRS + d] = (COL[67],) * 2
+    for s in range(8):                                 # wheat: green when it's planted, gold when it's ripe
+        kinds[C_WHEAT + s] = (tuple((a * (7 - s) + b * s) // 7 for a, b in zip((72, 150, 40), (180, 165, 65))),) * 2
+    for c, (t, s) in kinds.items(): top[c], side[c] = t, s
+    return top, side
+CODE_TOP, CODE_SIDE = code_looks()
+# shapes: half high (slabs, beds, cake), stairs, flat on the block under them (snow cover, a shut trapdoor)
+HALF = set(range(C_SLAB, C_SLAB + 4)) | {C_BED_FOOT, C_BED_HEAD, 92}
+STAIRS = set(range(C_WSTAIRS, C_CSTAIRS + 4))
+FLAT_ON = {78, C_TRAPDOOR}
+
+
+# ---------------------------------------------------------------- biomes (grass and leaf colours)
+# Beta saves no biomes: the game works out each column's temperature and rainfall from the world seed (Beta 1.7.3's
+# WorldChunkManager: three layers of simplex noise, each seeded with java.util.Random(seed * a constant)), the same on
+# the server and in every client. This is that, to the last bit, so the colours match the game's.
+class JRand:
+    M = (1 << 48) - 1
+    def __init__(self, seed): self.s = (seed ^ 0x5DEECE66D) & self.M
+    def next(self, bits):
+        self.s = (self.s * 0x5DEECE66D + 0xB) & self.M
+        v = self.s >> (48 - bits)
+        return v - (1 << 32) if v >= 1 << 31 else v
+    def double(self): return ((self.next(26) << 27) + self.next(27)) * (1.0 / (1 << 53))
+    def int(self, n):
+        if n & -n == n: return (n * self.next(31)) >> 31
+        while True:
+            bits = self.next(31); val = bits % n
+            if bits - val + (n - 1) < 1 << 31: return val
+
+
+class Simplex:
+    F, G = 0.5 * (3.0 ** 0.5 - 1.0), (3.0 - 3.0 ** 0.5) / 6.0
+    GRAD = ((1, 1), (-1, 1), (1, -1), (-1, -1), (1, 0), (-1, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (0, 1), (0, -1))
+    def __init__(self, r):
+        self.ox = r.double() * 256; self.oy = r.double() * 256; r.double()   # (a third offset, unused in 2D)
+        p = list(range(256))
+        for i in range(256):
+            j = r.int(256 - i) + i; p[i], p[j] = p[j], p[i]
+        self.p = p + p
+    def at(self, x, y):
+        p, G = self.p, self.G
+        x += self.ox; y += self.oy
+        t = (x + y) * self.F; i, j = x + t, y + t
+        i = int(i) if i > 0 else int(i) - 1; j = int(j) if j > 0 else int(j) - 1   # the game's own floor
+        u = (i + j) * G; x0 = x - (i - u); y0 = y - (j - u)
+        i1 = 1 if x0 > y0 else 0; j1 = 1 - i1
+        ii, jj = i & 255, j & 255; n = 0.0
+        for gx, gy, g in ((x0, y0, p[ii + p[jj]] % 12), (x0 - i1 + G, y0 - j1 + G, p[ii + i1 + p[jj + j1]] % 12),
+                          (x0 - 1.0 + 2.0 * G, y0 - 1.0 + 2.0 * G, p[ii + 1 + p[jj + 1]] % 12)):
+            a = 0.5 - gx * gx - gy * gy
+            if a >= 0:
+                a *= a; n += a * a * (self.GRAD[g][0] * gx + self.GRAD[g][1] * gy)
+        return 70.0 * n
+
+
+class Biomes:
+    def __init__(self, seed):
+        def octaves(s, n):
+            s &= (1 << 64) - 1; r = JRand(s - (1 << 64) if s >= 1 << 63 else s)
+            return [Simplex(r) for _ in range(n)]
+        self.t, self.r, self.n = octaves(seed * 9871, 4), octaves(seed * 39811, 4), octaves(seed * 543321, 2)
+    @staticmethod
+    def noise(octs, x, z, sx, sz, fm):
+        sx /= 1.5; sz /= 1.5; v = 0.0; f = 1.0; am = 1.0
+        for o in octs:
+            v += o.at(x * (sx * f), z * (sz * f)) * (0.55 / am); f *= fm; am *= 0.5
+        return v
+    def lookup(self, x, z):
+        """(i, j) as the game looks up its colour maps: (1 - temperature) and (1 - rain * temperature), * 255."""
+        t = self.noise(self.t, x, z, 0.02500000037252903, 0.02500000037252903, 0.25)
+        r = self.noise(self.r, x, z, 0.05000000074505806, 0.05000000074505806, 0.3333333333333333)
+        d0 = self.noise(self.n, x, z, 0.25, 0.25, 0.5882352941176471) * 1.1 + 0.5
+        t = (t * 0.15 + 0.7) * (1.0 - 0.01) + d0 * 0.01
+        r = (r * 0.15 + 0.5) * (1.0 - 0.002) + d0 * 0.002
+        t = 1.0 - (1.0 - t) * (1.0 - t)
+        t, r = min(1.0, max(0.0, t)), min(1.0, max(0.0, r))
+        return int((1.0 - t) * 255.0) // 16 * 16, int((1.0 - r * t) * 255.0) // 16 * 16   # steps of 16: no visible bands, smaller pictures
+
+
+# The game's colour maps as a blend of three corners (cold, dry, wet), fitted to them (within a few shades), times how
+# dark the block's texture is (the rest of the colours are the textures' averages too).
+GRASS_C = ((143, 178, 155), (186, 184, 84), (85, 202, 55)); LEAF_C = ((114, 158, 129), (169, 165, 41), (44, 188, 5))
+def biome_rgb(cn, f, i, j): return tuple((i * cn[0][k] + (j - i) * cn[1][k] + (255 - j) * cn[2][k]) * f // 25500 for k in range(3))
+
+
+def code_rgb(code, bij):
+    """The top colour of a code in a column whose biome is bij ((i, j), or None without a seed)."""
+    if bij and code == 2: return biome_rgb(GRASS_C, 80, *bij)
+    if bij and code == 18: return biome_rgb(LEAF_C, 60, *bij)
+    return CODE_TOP[code]
 
 
 # ---------------------------------------------------------------- NBT (reading only)
@@ -144,8 +283,9 @@ def top_nether(col):
     return y
 
 
-def block_colour(col, data, base, y):
-    """Colour of the block at height y of one column (col: its 128 block ids). Water: blended with what's under it."""
+def block_colour(col, data, base, y, bij=None):
+    """Colour of the block at height y of one column (col: its 128 block ids). Water: blended with what's under it.
+    bij: the column's biome (Biomes.lookup), or None."""
     b = col[y]
     if b in WATER:
         d = y
@@ -154,16 +294,16 @@ def block_colour(col, data, base, y):
         f = min(y - d, 8) / 8 * 0.3 + 0.62            # deeper water: less of the floor shows through
         w = COL[9]
         return tuple(int(w[i] * f + under[i] * (1 - f)) for i in range(3))
-    if b == 35:
-        k = base + y
-        return WOOL[(data[k >> 1] >> (4 * (k & 1))) & 15]
-    return COL.get(b, OTHER)
+    k = base + y
+    code = code_of(b, (data[k >> 1] >> (4 * (k & 1))) & 15)
+    return code_rgb(code, bij) if code else COL.get(b, OTHER)
 
 
 # ---------------------------------------------------------------- flat layers (top-down, the minimap)
-def draw_flat(path, nether=False):
-    """rgb and heights (both 512x512 bytearrays) for one .mcr file."""
+def draw_flat(path, nether=False, rx=0, rz=0, seed=None):
+    """rgb and heights (both 512x512 bytearrays) for one .mcr file, region (rx, rz)."""
     bg = bg_for(nether)
+    biomes = Biomes(seed) if seed is not None else None; cells = {}
     rgb = bytearray(bg * (T * T)); height = bytearray(T * T); water = bytearray(T * T); seen = bytearray(T * T)
     top = top_nether if nether else top_overworld
     for i, blocks, meta in chunks(path):
@@ -176,7 +316,12 @@ def draw_flat(path, nether=False):
                 if y < 0: continue
                 p = (oz + lz) * T + ox + lx
                 height[p] = y; water[p] = col[y] in WATER; seen[p] = 255
-                rgb[3 * p:3 * p + 3] = bytes(block_colour(col, meta, base, y))
+                # the biome once per 4 x 4 columns: it changes over tens of blocks, and a shade's step every block or
+                # two would only make the pictures bigger
+                wx, wz = (rx * T + ox + lx) & ~3, (rz * T + oz + lz) & ~3
+                bij = cells.get((wx, wz)) if biomes else None
+                if biomes and bij is None: bij = cells[(wx, wz)] = biomes.lookup(wx, wz)
+                rgb[3 * p:3 * p + 3] = bytes(block_colour(col, meta, base, y, bij))
     # shading: a block higher than the one north of it is lit, lower is in shadow (water stays flat)
     for z in range(1, T):
         for x in range(T):
@@ -194,8 +339,8 @@ def draw_flat(path, nether=False):
 
 
 def flat_job(job):
-    src, out, hout, nether = job
-    rgb, hp = draw_flat(src, nether)
+    src, out, hout, nether, rx, rz, seed = job
+    rgb, hp = draw_flat(src, nether, rx, rz, seed)
     png_write(out, T, T, rgb)
     png_write(hout, T, T, hp)
     return out
@@ -212,8 +357,15 @@ def flat_job(job):
 IW, IH = 2048, 1280
 NEAR = 12
 TREE = bytes((17, 18))
-# blocks that don't hide what's behind or under them: the small ones, plus fences, glass and water
-CLEAR = bytes(sorted(set(SEE_THROUGH) | {85, 20, 8, 9}))
+# blocks (and codes) that don't hide what's behind or under them: the small ones, plus fences, glass, water and the
+# ones that aren't full blocks
+CLEAR = bytes(sorted(set(SEE_THROUGH) | {85, 20, 8, 9} | HALF | STAIRS | FLAT_ON))
+AO = (1, 0.84, 0.72, 0.62)                         # a top pixel's shade by how many solid blocks touch it
+# stairs: the high half's side (0 +x, 1 -x, 2 +z, 3 -z of the turned world) for each view and way up, and their look
+STAIR_VIEW = ((0, 1, 2, 3), (2, 3, 1, 0), (1, 0, 3, 2), (3, 2, 0, 1))
+STAIR_LOOK = (('..T.', '.TTT', 'TTRR', 'LLRR'), ('.T..', 'TTR.', 'LLTT', 'LLRR'), ('.T..', 'TTT.', 'LLTT', 'LLRR'),
+              ('..T.', '.LTT', 'TTRR', 'LLRR'))
+HALF_LOOK, FLAT_LOOK = ('....', '.TT.', 'TTTT', 'LLRR'), ('....', '....', '.TT.', 'TTTT')
 SMALL = {66, 27, 28, 50, 75, 76, 85, 63, 68}       # drawn as little shapes: rails, torches, fences, signs
 FLOWERS = {37: b'\xff\xe2\x28', 38: b'\xd6\x22\x22'}   # one pixel each, sticking up (dandelion, rose)
 WATER_RGB, GLASS_RGB = (34, 82, 214), (205, 232, 240)
@@ -227,7 +379,7 @@ def ground_floor(cols):
     INF = 255
     gr = [INF] * (T * T)
     for (lx, lz), c in cols.items():
-        col, y = c[0], c[3]
+        col, y = c[0], c[2]
         while y > 0 and (col[y] in CLEAR or col[y] in TREE): y -= 1
         gr[lz * T + lx] = y
     def slide(line):                                   # minimum over a window of 2 NEAR + 1, in one pass
@@ -259,15 +411,16 @@ def turn_region(rx, rz, k):
 def shade(c, f): return bytes(min(255, int(v * f)) for v in c)
 
 
-def draw_iso(path, nether=False, k=0):
-    """(rgb, alpha, torches) of one region's picture in view k. alpha: 0 nothing drawn, 255 solid, between: see-
-    through (water or glass over nothing of this region; iso_compose blends those over the regions behind), with rgb
-    premultiplied by it. Nether: cut under the bedrock roof."""
+def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None):
+    """(rgb, alpha, torches) of one region's picture in view k (region (rx, rz), unturned). alpha: 0 nothing drawn,
+    255 solid, between: see-through (water or glass over nothing of this region; iso_compose blends those over the
+    regions behind), with rgb premultiplied by it. Nether: cut under the bedrock roof."""
     rgb = bytearray(IW * IH * 3); mask = bytearray(IW * IH)
     wet = bytearray(IW * IH)                           # water pixels, and what was there before the water:
     under = bytearray(IW * IH * 3); under_a = bytearray(IW * IH)
     top = top_nether if nether else top_overworld
-    cols = {}                                          # turned (lx, lz) -> (column bytes, data, base, top, highest)
+    biomes = Biomes(seed) if seed is not None else None
+    cols = {}                                          # turned (lx, lz) -> [column bytes, codes, top, highest, world x, z]
     for i, blocks, meta in chunks(path):
         ox, oz = (i % 32) * 16, (i // 32) * 16
         for lx in range(16):
@@ -277,13 +430,19 @@ def draw_iso(path, nether=False, k=0):
                 y = top(col)
                 if y >= 0:
                     up = y if nether else len(col.rstrip(b'\x00')) - 1   # torches, rails... above the top
-                    cols[turn_local(ox + lx, oz + lz, k)] = (col, meta, base, y, up)
-    looks = {}                                         # colour -> (2 px top, 4 px top, 4 px sides)
-    def look(c):
-        v = looks.get(c)
+                    cols[turn_local(ox + lx, oz + lz, k)] = [col, column_codes(col, meta, base), y, up,
+                                                             rx * T + ox + lx, rz * T + oz + lz]
+    bij = {}                                           # biome of a column, worked out when it's needed
+    def biome(c):
+        key = (c[4] & ~3, c[5] & ~3)                   # (once per 4 x 4 columns, as the fast drawer)
+        if key not in bij: bij[key] = biomes.lookup(*key)
+        return bij[key]
+    looks = {}                                         # (top, side colour) -> (2 px top, 4 px top, 4 px sides)
+    def look(c, s=None):
+        v = looks.get((c, s))
         if v is None:
-            t = bytes(c); l, r = shade(c, 0.70), shade(c, 0.86)
-            v = looks[c] = (t * 2, t * 4, l * 2 + r * 2)
+            t = bytes(c); l, r = shade(s or c, 0.70), shade(s or c, 0.86)
+            v = looks[(c, s)] = (t * 2, t * 4, l * 2 + r * 2)
         return v
     one2, one4, zero2, zero4 = b'\xff' * 2, b'\xff' * 4, b'\x00' * 2, b'\x00' * 4
 
@@ -323,31 +482,47 @@ def draw_iso(path, nether=False, k=0):
             put(p + 2 * IW + 1, shade(c, 0.8)); put(p + 2 * IW + 2, shade(c, 0.86))
             if b == 63: put(p + 3 * IW + 1, bytes((110, 85, 55)))
 
+    def shape(p, rows, t, l, r):                       # a 4 x 4 picture: T top, L left side, R right side, . nothing
+        for y, line in enumerate(rows):
+            for x, ch in enumerate(line):
+                if ch != '.': put(p + y * IW + x, t if ch == 'T' else l if ch == 'L' else r)
+
+    def darken(q, f): rgb[3 * q:3 * q + 3] = bytes(int(v * f) for v in rgb[3 * q:3 * q + 3])
+
     floor = ground_floor(cols)
+    for (lx, lz), c in cols.items(): c.append(min(c[2], floor[lz * T + lx]))   # where its drawing starts
+    def kept(n, y):
+        """The code at height y of the column at n, as far as the fast drawer keeps it: from the lowest start of it and
+        its four neighbours to one over its top (0 outside that, or with no column there)."""
+        c = cols.get(n)
+        if c is None or y > min(127, c[3] + 1): return 0
+        lo = min([c[6]] + [d[6] for d in (cols.get((n[0] + a, n[1] + b)) for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1))) if d])
+        return c[1][y] if y >= lo else 0
     ST = SEE_THROUGH
+    NEXT = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1))   # for the corner shadows
     for v in range(0, 1023):                           # back to front: x + z grows towards the viewer
         for lx in range(max(0, v - 511), min(511, v) + 1):
             lz = v - lx
             c = cols.get((lx, lz))
             if c is None: continue
-            col, meta, base, h, up = c
+            col, codes, h, up = c[:4]
             f1, f2 = cols.get((lx + 1, lz)), cols.get((lx, lz + 1))
-            c1 = f1[0] if f1 else None; h1 = f1[3] if f1 else -1
-            c2 = f2[0] if f2 else None; h2 = f2[3] if f2 else -1
+            c1 = f1[0] if f1 else None; h1 = f1[2] if f1 else -1; k1 = f1[1] if f1 else None
+            c2 = f2[0] if f2 else None; h2 = f2[2] if f2 else -1; k2 = f2[1] if f2 else None
             X = 2 * (lx - lz) + 1022
             # every block from just under the lowest ground nearby up to the top that has a face open to the air
             # (or to see-through blocks): its top, or the side facing the viewer (+x or +z). Above a column's top
             # counts as open (the Nether's cut roof), and so does a missing neighbour (the edge of the region or of
             # the generated world).
-            for y in range(min(h, floor[lz * T + lx]), up + 1):
-                b = col[y]
+            for y in range(c[6], up + 1):
+                b = codes[y]
                 if b == 0: continue
                 p = ((lx + lz) - 2 * y + 254) * IW + X
                 if b in SMALL or b in FLOWERS:
                     sprite(b, p); continue
                 if b in ST: continue
-                open1 = y > h1 or c1[y] in CLEAR       # the +x side
-                open2 = y > h2 or c2[y] in CLEAR       # the +z side
+                open1 = y > h1 or k1[y] in CLEAR       # the +x side
+                open2 = y > h2 or k2[y] in CLEAR       # the +z side
                 if b in WATER:
                     surface = not (y < 127 and col[y + 1] in WATER)
                     if surface:                        # the deeper, the less of the floor shows
@@ -362,25 +537,43 @@ def draw_iso(path, nether=False, k=0):
                     if c2 is not None and open2 and not (y <= h2 and c2[y] in WATER):
                         for q in (p + 2 * IW, p + 2 * IW + 1, p + 3 * IW, p + 3 * IW + 1): blend(q, (28, 56, 140), 0.7, True)
                     continue
-                if not (y == 127 or col[y + 1] in CLEAR or open1 or open2): continue
+                if not (y == 127 or codes[y + 1] in CLEAR or open1 or open2): continue
                 if b == 20:                            # glass: tinted, see-through
                     for q, f in ((p + 1, 1), (p + 2, 1), (p + IW, 1), (p + IW + 1, 1), (p + IW + 2, 1), (p + IW + 3, 1),
                                  (p + 2 * IW, .8), (p + 2 * IW + 1, .8), (p + 3 * IW, .8), (p + 3 * IW + 1, .8),
                                  (p + 2 * IW + 2, .9), (p + 2 * IW + 3, .9), (p + 3 * IW + 2, .9), (p + 3 * IW + 3, .9)):
                         blend(q, tuple(int(v * f) for v in GLASS_RGB), 0.38)
                     continue
-                t2, t4, s4 = look(block_colour(col, meta, base, y))
+                top, side = (code_rgb(b, biome(c)),) * 2 if biomes and b in (2, 18) else (CODE_TOP[b], CODE_SIDE[b])
+                if b == 2 and y < 127 and codes[y + 1] == 78: side = CODE_SIDE[78]   # snowy grass: white sides
+                if b in HALF or b in FLAT_ON or b in STAIRS:
+                    rows = HALF_LOOK if b in HALF else FLAT_LOOK if b in FLAT_ON else STAIR_LOOK[STAIR_VIEW[k][(b - C_WSTAIRS) & 3]]
+                    shape(p, rows, bytes(top), shade(side, 0.70), shade(side, 0.86)); continue
+                t2, t4, s4 = look(top, side)
+                q = p
                 rgb[3 * (p + 1):3 * (p + 3)] = t2; mask[p + 1:p + 3] = one2; wet[p + 1:p + 3] = zero2; tor[p + 1:p + 3] = zero2
                 p += IW; rgb[3 * p:3 * (p + 4)] = t4; mask[p:p + 4] = one4; wet[p:p + 4] = zero4; tor[p:p + 4] = zero4
                 p += IW; rgb[3 * p:3 * (p + 4)] = s4; mask[p:p + 4] = one4; wet[p:p + 4] = zero4; tor[p:p + 4] = zero4
                 p += IW; rgb[3 * p:3 * (p + 4)] = s4; mask[p:p + 4] = one4; wet[p:p + 4] = zero4; tor[p:p + 4] = zero4
+                # corner shadows: the top darker along the sides where a solid block stands one higher next to it
+                # (not when the block on top hides it: that covers the whole top)
+                if y < 127 and codes[y + 1] not in CLEAR: continue
+                sol = []
+                for a, d in NEXT:
+                    n = (lx + a, lz + d)
+                    e = kept(n, y + 1) if 0 <= n[0] <= 511 and 0 <= n[1] <= 511 else 0
+                    sol.append(1 if e and e not in CLEAR else 0)
+                if any(sol):
+                    cnt = (sol[0] + sol[4], sol[2] + sol[4], sol[0] + sol[3] + sol[6], sol[3] + sol[7], sol[1] + sol[7], sol[2] + sol[1] + sol[5])
+                    for n, (pr, pc) in enumerate(((0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (1, 3))):
+                        if cnt[n]: darken(q + pr * IW + pc, AO[cnt[n]])
     return rgb, mask, tor
 
 
 def iso_job(job):
-    src, out, nether, k = job
+    src, out, nether, k, rx, rz, seed = job
     if not os.path.exists(out):
-        rgb, mask, tor = draw_iso(src, nether, k)
+        rgb, mask, tor = draw_iso(src, nether, k, rx, rz, seed)
         tmp = out + '.tmp'
         with open(tmp, 'wb') as f:
             for part in (mask, rgb, tor): f.write(zlib.compress(bytes(part), 1))
@@ -520,16 +713,19 @@ def find_regions(world):
 
 def level_info(world):
     """(spawn [x, z] or None, when the world was last saved as a UTC datetime: the later of level.dat's LastPlayed
-    and the newest region file's time, since some servers never update LastPlayed)"""
+    and the newest region file's time, since some servers never update LastPlayed; the seed or None)"""
     times = [os.path.getmtime(p) for r in find_regions(world).values() for p in r.values()]
+    seed = None
     try:
         data = field(parse(gzip.decompress(open(os.path.join(world, 'level.dat'), 'rb').read())), 'Data')
         spawn = [field(data, 'SpawnX'), field(data, 'SpawnZ')]
         try: times.append(field(data, 'LastPlayed') / 1000)
         except Exception: pass
+        try: seed = int(field(data, 'RandomSeed'))
+        except Exception: pass
     except Exception:
         spawn = None
-    return spawn, datetime.datetime.fromtimestamp(max(times), datetime.timezone.utc) if times else datetime.datetime.now(datetime.timezone.utc)
+    return spawn, datetime.datetime.fromtimestamp(max(times), datetime.timezone.utc) if times else datetime.datetime.now(datetime.timezone.utc), seed
 
 
 def player_names(world):
@@ -588,7 +784,7 @@ def build(a):
         if glob.glob(os.path.join(world, 'region', '*.mca')):
             sys.exit('%s is an Anvil world (Minecraft 1.2 or newer); beta-map only reads Beta worlds (.mcr files).' % world)
         sys.exit('No Beta region files (region/r.X.Z.mcr) in %s. Point it at the world folder, the one with level.dat.' % world)
-    spawn, when = level_info(world)
+    spawn, when, seed = level_info(world)
     if a.spawn:
         try: spawn = [int(v) for v in a.spawn.split(',')]
         except ValueError: sys.exit('--spawn: give it as X,Z')
@@ -604,7 +800,8 @@ def build(a):
         tiles_dir, tiles_url = os.path.join(tiles_root, 'c'), 'tiles/c'
         print('  drawing with %s' % drawer, flush=True)
         try:
-            r = subprocess.run([drawer, world, os.path.join(cache, 'c'), tiles_dir, '--png-level', str(a.png_level)])
+            r = subprocess.run([drawer, world, os.path.join(cache, 'c'), tiles_dir, '--png-level', str(a.png_level)]
+                               + (['--seed', str(seed)] if seed is not None else []))
         except OSError as e:                           # built for another machine, not executable, ...
             sys.exit("%s can't run here (%s). Build it again on this machine (see the README), or draw in Python "
                      "with --no-drawer." % (drawer, e.strerror or e))
@@ -613,7 +810,7 @@ def build(a):
     else:
         tiles_dir, tiles_url = os.path.join(tiles_root, day), 'tiles/' + day
         shutil.rmtree(tiles_dir, ignore_errors=True); os.makedirs(tiles_dir)
-        layers = draw_python(a, world, regs, cache, tiles_dir)
+        layers = draw_python(a, world, regs, cache, tiles_dir, seed)
     write_site(a, out, world, day, when, spawn, next_draw, layers, tiles_root, tiles_dir, tiles_url)
 
 
@@ -653,8 +850,9 @@ def fast_drawer(cache):
     return None
 
 
-def draw_python(a, world, regs, cache, day_dir):
-    """The drawing in Python (no beta-map-draw built): every run draws a new tiles folder. Returns the layers."""
+def draw_python(a, world, regs, cache, day_dir, seed=None):
+    """The drawing in Python (no beta-map-draw built): every run draws a new tiles folder. Returns the layers. seed:
+    the world's, for the biome colours."""
     layers, keep = {}, set()
     pool = multiprocessing.Pool(a.jobs or max(1, (os.cpu_count() or 2) - 1))
     try:
@@ -665,7 +863,8 @@ def draw_python(a, world, regs, cache, day_dir):
             if not rs: continue
             o = os.path.join(day_dir, layer); os.makedirs(os.path.join(o, '0'))
             ho = os.path.join(day_dir, hlayer, '0'); os.makedirs(ho)
-            jobs = [(p, os.path.join(o, '0', '%d_%d.png' % k), os.path.join(ho, '%d_%d.png' % k), w == 'nether') for k, p in rs.items()]
+            jobs = [(p, os.path.join(o, '0', '%d_%d.png' % k), os.path.join(ho, '%d_%d.png' % k), w == 'nether', k[0], k[1], seed)
+                    for k, p in rs.items()]
             for _ in pool.imap_unordered(flat_job, jobs): pass
             zoom_out(pool, o, set(rs))
             layers[layer] = {'bounds': [min(r[0] for r in rs) * T, min(r[1] for r in rs) * T,
@@ -679,7 +878,7 @@ def draw_python(a, world, regs, cache, day_dir):
             for k in range(4):
                 layer = '%s%d' % (base_name, k)
                 cache_of = {turn_region(*key, k): os.path.join(cache, '%s-v%s-%s.bin' % (layer, VERSION, hashes[w][key])) for key in rs}
-                todo = [(rs[key], cache_of[turn_region(*key, k)], w == 'nether', k) for key in rs
+                todo = [(rs[key], cache_of[turn_region(*key, k)], w == 'nether', k, key[0], key[1], seed) for key in rs
                         if not os.path.exists(cache_of[turn_region(*key, k)])]
                 jobs[layer] = (cache_of, todo)
         alljobs = [j for _, todo in jobs.values() for j in todo]

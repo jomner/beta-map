@@ -165,7 +165,11 @@ account with that name, or Steve or Alex if there's none.
   with a face open to the air or to a see-through block.
 - **Drawing:** each visible block becomes a 4 x 4 pixel cube, with a lighter top and two darker sides. Regions are
   drawn back to front, so nearer blocks cover the ones behind. Water and glass are see-through, torches glow in
-  their own layer, and flowers, rails, fences and signs are small shapes.
+  their own layer, and flowers, rails, fences and signs are small shapes. Slabs, beds and cake are half high,
+  stairs show their step, and snow cover lies flat. A block's top is a little darker along a wall next to it.
+- **Colours:** each block kind's colour is its texture's average, by its data value too (birch logs, sandstone slabs,
+  ripe wheat). Grass and oak leaves take their biome's colour: Beta saves no biomes, so beta-map works them out from
+  the world's seed exactly as the game does, every 4 blocks.
 - **Four directions:** beta-map turns the world a quarter turn and draws it again, four times, for the turn buttons.
 - **Tiles:** the pictures are cut into squares of 512 x 512 pixels, with smaller copies for zooming out. The page
   (built on [Leaflet](https://leafletjs.com/)) loads only the squares you're looking at.
