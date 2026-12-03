@@ -80,7 +80,7 @@
      switches it */
   #views { position: absolute; z-index: 1000; left: var(--margin);
            top: calc(var(--margin) + 2 * var(--bs) + 3 * var(--u) + 2 * var(--gap)); display: grid; gap: calc(2 * var(--gap)); }
-  #views button { width: var(--bs); padding: 0 0 var(--u); box-shadow: 0 0 0 var(--u) var(--edge); }
+  #views button { width: var(--bs); padding: 0 0 var(--u); }   /* (the black outline: with the zoom buttons', below) */
 
   /* buttons: one look and one height (--bs) everywhere; pressed: sunk; can't be used here: greyed out */
   .row button, #views button, #players .btn, .leaflet-bar a, .leaflet-bar a:first-child, .leaflet-bar a:last-child {
@@ -114,6 +114,7 @@
     place-items: center; line-height: 1 !important; padding: 0 0 var(--u);
     box-shadow: 0 0 0 var(--u) var(--edge); }
   .leaflet-bar a:active { padding: var(--u) 0 0; }
+  #views button { box-shadow: 0 0 0 var(--u) var(--edge); }   /* the same 1u black outline as the zoom buttons */
 
   /* map labels and markers, on the same pixel grid */
   .leaflet-tooltip { background: var(--face); color: var(--text); font: inherit; padding: var(--u) calc(3 * var(--u)) calc(2 * var(--u));
