@@ -35,7 +35,10 @@
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
                font: calc(9 * var(--u)) / calc(10 * var(--u)) var(--font); }
   /* behind the tiles: the fog colour of the world on show (--void, set by show(); the same as the drawn tiles' edges) */
-  .leaflet-container { background: var(--void, var(--bg)); font: calc(9 * var(--u)) / calc(10 * var(--u)) var(--font); }
+  .leaflet-container { background: var(--void, var(--bg)); font: calc(9 * var(--u)) / calc(10 * var(--u)) var(--font);
+                       transition: background-color 1.5s ease-in-out; }
+  /* day to night and back: the new picture fades in over the old one (fadeTo) */
+  .leaflet-layer.fade { transition: opacity 1.5s ease-in-out; }
   #map { position: absolute; inset: 0; }
   .leaflet-tile { image-rendering: pixelated; image-rendering: crisp-edges; }
 
@@ -81,7 +84,9 @@
     border-color: var(--down-lo) var(--down-hi) var(--down-hi) var(--down-lo) !important; }
   .row button.turn { flex: 0 0 calc(20 * var(--u)); padding: calc(3 * var(--u)) 0 calc(4 * var(--u)); }
   .row button.turn:active, .row button.turn[aria-pressed] { padding: calc(4 * var(--u)) 0 calc(3 * var(--u)); }
-  .turn svg, .leaflet-bar a.view svg { width: calc(10 * var(--u)); height: calc(10 * var(--u)); display: block; margin: 0 auto;
+  .leaflet-bar a[aria-pressed="true"] { background: var(--down);
+    border-color: var(--down-lo) var(--down-hi) var(--down-hi) var(--down-lo) !important; }
+  .turn svg, .leaflet-bar a svg { width: calc(10 * var(--u)); height: calc(10 * var(--u)); display: block; margin: 0 auto;
               shape-rendering: crispEdges; filter: drop-shadow(var(--u) var(--u) 0 var(--shadow)); }
   #right svg { transform: scaleX(-1); filter: drop-shadow(calc(-1 * var(--u)) var(--u) 0 var(--shadow)); }
   #settings .row span { flex: 1; justify-items: start; padding-left: calc(4 * var(--u)); color: var(--text);
@@ -441,13 +446,31 @@
   const mini = L.map('mini', { crs: L.CRS.Simple, minZoom: m.minZoom - MINI_OUT, maxZoom: 2, zoomControl: false, attributionControl: false,
     dragging: false, scrollWheelZoom: false, doubleClickZoom: false, boxZoom: false, keyboard: false, touchZoom: false });
   let main = null, small = null, outline = null, marks = L.layerGroup().addTo(map);
+  const prefs = {};                                     // (settings: below)
   // the 2D / 3D switch: a third button under + and -, its icon shows what it switches to
   const viewBtn = L.DomUtil.create('a', 'view', map.zoomControl.getContainer());
   viewBtn.href = '#'; viewBtn.setAttribute('role', 'button'); L.DomEvent.disableClickPropagation(viewBtn);
+  // Night (only if beta_map.py drew it, --night): the Overworld at night, by the light the world saves with its blocks.
+  // The button under the 2D / 3D one switches it, fading one picture into the other; remembered in this browser.
+  const nightBtn = L.DomUtil.create('a', 'view', map.zoomControl.getContainer());
+  nightBtn.href = '#'; nightBtn.setAttribute('role', 'button'); L.DomEvent.disableClickPropagation(nightBtn);
+  const hasNight = w => w === 'overworld' && !!m.layers['iso0-night'] && !!m.layers['flat-night'];
+  const isNight = () => !!prefs.night && hasNight(world);
+  const mainName = () => isNight() ? (top ? 'flat-night' : WORLDS[world].iso + rot + '-night') : top ? WORLDS[world].mini : WORLDS[world].iso + rot;
+  const miniName = () => isNight() ? 'flat-night' : WORLDS[world].mini;
+  // the void behind the tiles: the game's fog, by day or at midnight (the drawn tiles' edges are the same)
+  const setVoid = () => document.documentElement.style.setProperty('--void', world === 'nether' ? '#330808' : isNight() ? '#0b0c16' : '#c0d8ff');
+  // a new tile layer over the old one, faded in once its tiles are in (or after 2.5 s); then the old one goes
+  function fadeTo(onMap, old, name, opts) {
+    const layer = layerOf(name, Object.assign({ opacity: 0, className: 'fade' }, opts)).addTo(onMap);
+    let started = false;
+    const go = () => { if (started) return; started = true; layer.setOpacity(1); setTimeout(() => { if (old) old.remove(); }, 1600); };
+    layer.once('load', go); setTimeout(go, 2500);
+    return layer;
+  }
 
   // ---- settings (remembered in this browser only)
   const NONE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';   // see-through
-  const prefs = {};
   try { Object.assign(prefs, JSON.parse(localStorage.getItem('mapPrefs') || '{}')); } catch (e) { /* defaults */ }
   prefs.torches = true;    // torches always shown
   const savePrefs = () => { try { localStorage.setItem('mapPrefs', JSON.stringify(prefs)); } catch (e) { /* fine */ } };
@@ -462,7 +485,7 @@
     const name = WORLDS[world].iso + rot + '-torches', info = m.layers[name];
     if (!prefs.torches || !info || !info.list || top) return;
     torchLayer = new TorchLayer(TILES + '/' + name + '/{z}/{x}_{y}.png' + V, { tileSize: m.tile,
-      minZoom: 0, maxZoom: 3, minNativeZoom: 0, maxNativeZoom: 0, noWrap: true, errorTileUrl: NONE, keepBuffer: 4,
+      minZoom: 0, maxZoom: 3, minNativeZoom: 0, maxNativeZoom: 0, noWrap: true, errorTileUrl: NONE, keepBuffer: 4, zIndex: 2,
       have: new Set(info.list) }).addTo(map);
   }
   // on/off switches in #settings: SWITCHES maps a button id to its pref and what to redo when it changes
@@ -494,6 +517,29 @@
   const CUBE = rows([[4, 5], [2, 3, 6, 7], [0, 1, 8, 9], [0, 2, 3, 6, 7, 9], [0, 4, 5, 9], [0, 4, 5, 9], [0, 4, 5, 9],
                      [0, 1, 4, 5, 8, 9], [2, 3, 4, 5, 6, 7], [4, 5]]);
   document.querySelectorAll('.turn').forEach(b => b.innerHTML = arrowSvg);
+  // the night button: a crescent moon switches to night, a sun back to day
+  const cells = f => [...Array(100).keys()].map(i => [i % 10, Math.floor(i / 10)]).filter(([x, y]) => f(x + .5, y + .5));
+  const inDisc = (x, y, cx, cy, r) => (x - cx) ** 2 + (y - cy) ** 2 <= r * r;
+  const MOON = cells((x, y) => inDisc(x, y, 5, 5, 4.8) && !inDisc(x, y, 7, 3.5, 3.9));
+  const SUN = cells((x, y) => inDisc(x, y, 5, 5, 2.6)).concat([[4, 0], [5, 0], [4, 9], [5, 9], [0, 4], [0, 5], [9, 4], [9, 5], [1, 1], [8, 1], [1, 8], [8, 8]]);
+  // the zoom buttons: drawn like the other icons (the font's + and - came out at two different sizes)
+  const bar = (x, y) => Math.abs(y - 5) < 1 && Math.abs(x - 5) < 4;
+  map.zoomControl._zoomInButton.innerHTML = pixels(cells((x, y) => bar(x, y) || bar(y, x)));
+  map.zoomControl._zoomOutButton.innerHTML = pixels(cells(bar));
+  function showNight() {
+    nightBtn.style.setProperty('display', hasNight(world) ? '' : 'none', hasNight(world) ? '' : 'important');
+    nightBtn.innerHTML = pixels(isNight() ? SUN : MOON);
+    nightBtn.title = isNight() ? 'Day' : 'Night';
+    nightBtn.setAttribute('aria-label', nightBtn.title); nightBtn.setAttribute('aria-pressed', isNight());
+  }
+  nightBtn.onclick = e => {
+    e.preventDefault();
+    if (!world || !hasNight(world)) return;
+    prefs.night = !prefs.night; savePrefs();
+    main = fadeTo(map, main, mainName(), { minZoom: m.minZoom, maxZoom: map.options.maxZoom });
+    small = fadeTo(mini, small, miniName(), { minZoom: m.minZoom - MINI_OUT, maxZoom: 2 });
+    setVoid(); showNight();
+  };
   let target = null, targetLL = null;                   // where show() put the view, until the heights are in
   let last = null, soon = 0;
   const coords = document.getElementById('coords');
@@ -503,16 +549,16 @@
     const newWorld = w !== world;
     if (newWorld) miniY = null;
     world = w; rot = ((k % 4) + 4) % 4; top = !!t && !!m.layers[WORLDS[w].mini];
-    document.documentElement.style.setProperty('--void', w === 'nether' ? '#330808' : '#c0d8ff');   // the game's fog
+    setVoid(); showNight();
     x = Math.floor(x); z = Math.floor(z);
     const y = await heightNow(x, z);
     if (main) main.remove();
     const maxZoom = top ? 4 : 3;                       // (top-down: 16 px per block; one colour each, so closer shows nothing)
     // (not setMaxZoom: from further in, that starts a zoom of its own, which lands after setView below and moves it)
     if (map.options.maxZoom !== maxZoom) { map.options.maxZoom = maxZoom; map.fire('zoomlevelschange'); }
-    main = layerOf(top ? WORLDS[w].mini : WORLDS[w].iso + rot, { minZoom: m.minZoom, maxZoom }).addTo(map);
+    main = layerOf(mainName(), { minZoom: m.minZoom, maxZoom }).addTo(map);
     drawTorches();
-    if (newWorld || !small) { if (small) small.remove(); small = layerOf(WORLDS[w].mini, { minZoom: m.minZoom - MINI_OUT, maxZoom: 2 }).addTo(mini); }
+    if (newWorld || !small) { if (small) small.remove(); small = layerOf(miniName(), { minZoom: m.minZoom - MINI_OUT, maxZoom: 2 }).addTo(mini); }
     map.setView(toLL(x, z, y), zoom, { animate: false });   // a jump: the center is right at once
     target = [x, z]; targetLL = map.getCenter();
     marks.clearLayers();

@@ -1,7 +1,8 @@
 #!/bin/bash
 # beta-map-draw against the Python drawing, and its redraws. WORLD is a Beta world folder (a copy: this adds two
 # oddly named region files to it); it takes a few minutes for a handful of regions. Exit code 0 if all passed.
-#   bash tests/drawer-test.sh WORLD
+#   bash tests/drawer-test.sh WORLD [--night]
+# (--night: every run draws the night layers too)
 # Checks:
 #   1  the drawer's site is pixel for pixel the Python drawing's
 #   2  built without -std=c99 and with -march=native (fused multiply-add allowed): still the same (the pragma)
@@ -10,13 +11,13 @@
 #   5  a run stopped halfway: the site doesn't change; the next run finishes it
 #   6  region files named r.00.0.mcr and r.+0.0.mcr are ignored by both drawers
 set -u
-HERE=$(cd "$(dirname "$0")/.." && pwd); WORLD=$(cd "$1" && pwd)
+HERE=$(cd "$(dirname "$0")/.." && pwd); WORLD=$(cd "$1" && pwd); X=("${@:2}")
 W=$(mktemp -d /tmp/bm-test-XXXX); BM="$W/bm"; fails=0
 mkdir -p "$BM" && cp "$HERE/beta_map.py" "$HERE/beta-map-draw.c" "$BM/" && cp -r "$HERE/web" "$BM/"
 cc -std=c99 -O2 -Wall -o "$BM/beta-map-draw" "$BM/beta-map-draw.c" -lz -lm || exit 1
 cc -O2 -march=native -o "$W/bmd-fused" "$BM/beta-map-draw.c" -lz -lm || exit 1
 check() { if python3 "$HERE/tests/compare.py" "$W/py" "$2" > "$W/cmp.log" 2>&1; then echo "PASS $1"; else echo "FAIL $1"; tail -5 "$W/cmp.log"; fails=$((fails + 1)); fi; }
-draw() { python3 "$BM/beta_map.py" "$WORLD" "$@" > "$W/run.log" 2>&1 || { echo "  (run failed)"; tail -3 "$W/run.log"; }; }
+draw() { python3 "$BM/beta_map.py" "$WORLD" "$@" ${X[@]+"${X[@]}"} > "$W/run.log" 2>&1 || { echo "  (run failed)"; tail -3 "$W/run.log"; }; }
 tilesum() { find "$1/tiles/c" -path '*/.next' -prune -o -name '*.png' -print0 | sort -z | xargs -0 cat | md5sum; }
 
 r0=$(ls "$WORLD/region" | head -1)
@@ -32,7 +33,7 @@ before=$(tilesum "$W/c")
 set -- $(ls "$WORLD/region" | grep -E '^r\.-?[0-9]+\.-?[0-9]+\.mcr$' | head -2)
 cp "$WORLD/region/$1" "$W/keep.mcr"; cp "$WORLD/region/$2" "$WORLD/region/$1"
 chmod a-w "$W/c-cache/c"
-"$BM/beta-map-draw" "$WORLD" "$W/c-cache/c" "$W/c/tiles/c" > "$W/stop.log" 2>&1; code=$?
+"$BM/beta-map-draw" "$WORLD" "$W/c-cache/c" "$W/c/tiles/c" ${X[@]+"${X[@]}"} > "$W/stop.log" 2>&1; code=$?
 chmod u+w "$W/c-cache/c"
 if [ $code -ne 0 ] && grep -q "drawing" "$W/stop.log" && [ "$(tilesum "$W/c")" = "$before" ]; then
   echo "PASS 5a a run that failed after drawing changed nothing on the site"

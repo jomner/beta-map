@@ -10,7 +10,8 @@ unchanged regions come from a cache next to OUT (OUT-cache), so later runs are m
 What it draws:
   iso0..iso3, nether-iso0..3   the world as little 4 px cubes, seen from the four directions (the main view)
   iso*-torches                 torch flames, in their own see-through tiles over the main view
-  flat, nether                 top-down pictures, 1 px per block (the minimap)
+  iso0-night..iso3-night       (--night) the Overworld at night, lit by the light the world saves with its blocks
+  flat, nether, flat-night     top-down pictures, 1 px per block (the minimap)
   height, nether-height        each column's top block height (red) and whether there's a column (green), so the
                                page can put coordinates, places and players exactly on the 3D view
 Only reads the world; safe to run on a live server's world, but a copy (or a backup) gives a cleaner picture.
@@ -24,10 +25,13 @@ VERSION = '3'                                       # bump when the drawing chan
                                                     # biome colours, slab and stair shapes, corner shadows)
 T, MIN_ZOOM = 512, -4
 # Where there's no world: the game's own fog colour (Beta 1.7.3: Overworld daytime fog 0.753, 0.847, 1.0; Nether
-# 0.2, 0.03, 0.03), as in beta-map-draw.c. Nether layers are the ones with "nether" in their name.
-BGS = ((192, 216, 255), (51, 8, 8))
+# 0.2, 0.03, 0.03), as in beta-map-draw.c; and for the night layers, the Overworld's fog at midnight. Nether layers
+# are the ones with "nether" in their name, night layers the ones with "night".
+BGS = ((192, 216, 255), (51, 8, 8), (11, 12, 22))
 def bg_for(nether): return bytes(BGS[1 if nether else 0])
-def layer_is_nether(path): return 'nether' in os.path.basename(os.path.normpath(path))
+def bg_of(path):
+    name = os.path.basename(os.path.normpath(path))
+    return bytes(BGS[1 if 'nether' in name else 2 if 'night' in name else 0])
 
 # ---------------------------------------------------------------- colours (Beta 1.7.3 block ids)
 COL = {1: (125, 125, 125), 2: (106, 160, 64), 3: (134, 96, 67), 4: (112, 112, 112), 5: (180, 144, 90), 7: (60, 60, 60),
@@ -192,6 +196,26 @@ def code_rgb(code, bij):
     return CODE_TOP[code]
 
 
+# ---------------------------------------------------------------- night (--night)
+# Each face is lit by the light the world saved in the block in front of it (sky << 4 | block light, 0..15 each): the
+# sky's light is moonlight, a cool blue (full where the sky is open), and block light (torches, lava...) is the game's
+# own brightness curve, a little warm; whichever is brighter. As in beta-map-draw.c.
+GAME = [(1.0 - f1) / (f1 * 3.0 + 1.0) * 0.95 + 0.05 for f1 in (1.0 - i / 15.0 for i in range(16))]
+MOON, WARM = (0.24, 0.29, 0.42), (1.0, 0.96, 0.88)
+def night_f(lv):
+    sky, blk = lv >> 4, lv & 15
+    m = max(0, sky - 11) / 4.0; b = GAME[blk] if blk else 0
+    return tuple(max(MOON[i] * m, b * WARM[i]) for i in range(3))
+def scale3(c, f): return bytes(min(255, int(c[i] * f[i])) for i in range(3))
+def column_light(sky, blk, base):
+    """sky << 4 | block light, per height, of the column at base."""
+    s, b = sky[base >> 1:(base >> 1) + 64], blk[base >> 1:(base >> 1) + 64]
+    out = bytearray(128)
+    out[0::2] = bytes((x & 15) << 4 | (y & 15) for x, y in zip(s, b))
+    out[1::2] = bytes((x & 0xF0) | y >> 4 for x, y in zip(s, b))
+    return out
+
+
 # ---------------------------------------------------------------- NBT (reading only)
 def read_tag(s, t):
     if t == 1: return struct.unpack('>b', s.read(1))[0]
@@ -253,8 +277,9 @@ def png_read(path):
 
 
 # ---------------------------------------------------------------- reading region files
+NO_SKY, NO_LAMPS = bytes(b'\xff' * 16384), bytes(16384)   # a chunk saved without light: open sky, no lamps
 def chunks(path):
-    """(chunk index 0..1023, Blocks, Data) for each readable chunk of a .mcr file."""
+    """(chunk index 0..1023, Blocks, Data, SkyLight, BlockLight) for each readable chunk of a .mcr file."""
     data = open(path, 'rb').read()
     for i in range(1024):
         loc = struct.unpack('>I', data[4 * i:4 * i + 4])[0]
@@ -264,7 +289,8 @@ def chunks(path):
             raw = data[off + 5:off + 4 + ln]
             raw = zlib.decompress(raw) if data[off + 4] == 2 else gzip.decompress(raw)
             lv = field(parse(raw), 'Level')
-            yield i, field(lv, 'Blocks'), field(lv, 'Data')
+            light = {n: v for n, v in lv if n in ('SkyLight', 'BlockLight') and isinstance(v, bytearray) and len(v) == 16384}
+            yield i, field(lv, 'Blocks'), field(lv, 'Data'), light.get('SkyLight', NO_SKY), light.get('BlockLight', NO_LAMPS)
         except Exception:
             continue                                   # a broken chunk stays blank
 
@@ -300,13 +326,15 @@ def block_colour(col, data, base, y, bij=None):
 
 
 # ---------------------------------------------------------------- flat layers (top-down, the minimap)
-def draw_flat(path, nether=False, rx=0, rz=0, seed=None):
-    """rgb and heights (both 512x512 bytearrays) for one .mcr file, region (rx, rz)."""
+def draw_flat(path, nether=False, rx=0, rz=0, seed=None, night=False):
+    """rgb and heights (both 512x512 bytearrays) for one .mcr file, region (rx, rz); with night, the rgb at night
+    too (or None)."""
     bg = bg_for(nether)
     biomes = Biomes(seed) if seed is not None else None; cells = {}
     rgb = bytearray(bg * (T * T)); height = bytearray(T * T); water = bytearray(T * T); seen = bytearray(T * T)
+    toplit = bytearray(T * T)                          # (night) the light over each column's top block
     top = top_nether if nether else top_overworld
-    for i, blocks, meta in chunks(path):
+    for i, blocks, meta, sky, blk in chunks(path):
         ox, oz = (i % 32) * 16, (i // 32) * 16
         for lx in range(16):
             for lz in range(16):
@@ -322,6 +350,9 @@ def draw_flat(path, nether=False, rx=0, rz=0, seed=None):
                 bij = cells.get((wx, wz)) if biomes else None
                 if biomes and bij is None: bij = cells[(wx, wz)] = biomes.lookup(wx, wz)
                 rgb[3 * p:3 * p + 3] = bytes(block_colour(col, meta, base, y, bij))
+                if night:
+                    k = base + y + 1
+                    toplit[p] = ((sky[k >> 1] >> (4 * (k & 1))) & 15) << 4 | ((blk[k >> 1] >> (4 * (k & 1))) & 15) if y < 127 else 0xF0
     # shading: a block higher than the one north of it is lit, lower is in shadow (water stays flat)
     for z in range(1, T):
         for x in range(T):
@@ -335,14 +366,20 @@ def draw_flat(path, nether=False, rx=0, rz=0, seed=None):
     hp = bytearray(3 * T * T)                          # red: height of the top block; green: 255 where there's a column
     hp[0::3] = height
     hp[1::3] = seen
-    return rgb, hp
+    nrgb = None
+    if night:                                          # at night: lit by the light over the top block
+        nrgb = bytearray(bytes(BGS[2]) * (T * T))
+        for p in range(T * T):
+            if seen[p]: nrgb[3 * p:3 * p + 3] = scale3(rgb[3 * p:3 * p + 3], night_f(toplit[p]))
+    return rgb, hp, nrgb
 
 
 def flat_job(job):
-    src, out, hout, nether, rx, rz, seed = job
-    rgb, hp = draw_flat(src, nether, rx, rz, seed)
+    src, out, hout, nout, nether, rx, rz, seed = job
+    rgb, hp, nrgb = draw_flat(src, nether, rx, rz, seed, nout is not None)
     png_write(out, T, T, rgb)
     png_write(hout, T, T, hp)
+    if nout: png_write(nout, T, T, nrgb)
     return out
 
 
@@ -411,17 +448,18 @@ def turn_region(rx, rz, k):
 def shade(c, f): return bytes(min(255, int(v * f)) for v in c)
 
 
-def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None):
+def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None, night=False):
     """(rgb, alpha, torches) of one region's picture in view k (region (rx, rz), unturned). alpha: 0 nothing drawn,
     255 solid, between: see-through (water or glass over nothing of this region; iso_compose blends those over the
-    regions behind), with rgb premultiplied by it. Nether: cut under the bedrock roof."""
+    regions behind), with rgb premultiplied by it. Nether: cut under the bedrock roof. night: lit as at night."""
     rgb = bytearray(IW * IH * 3); mask = bytearray(IW * IH)
     wet = bytearray(IW * IH)                           # water pixels, and what was there before the water:
     under = bytearray(IW * IH * 3); under_a = bytearray(IW * IH)
     top = top_nether if nether else top_overworld
     biomes = Biomes(seed) if seed is not None else None
     cols = {}                                          # turned (lx, lz) -> [column bytes, codes, top, highest, world x, z]
-    for i, blocks, meta in chunks(path):
+    light = {}                                         # (night) turned (lx, lz) -> its column_light
+    for i, blocks, meta, sky, blk in chunks(path):
         ox, oz = (i % 32) * 16, (i // 32) * 16
         for lx in range(16):
             for lz in range(16):
@@ -430,8 +468,9 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None):
                 y = top(col)
                 if y >= 0:
                     up = y if nether else len(col.rstrip(b'\x00')) - 1   # torches, rails... above the top
-                    cols[turn_local(ox + lx, oz + lz, k)] = [col, column_codes(col, meta, base), y, up,
-                                                             rx * T + ox + lx, rz * T + oz + lz]
+                    n = turn_local(ox + lx, oz + lz, k)
+                    cols[n] = [col, column_codes(col, meta, base), y, up, rx * T + ox + lx, rz * T + oz + lz]
+                    if night: light[n] = column_light(sky, blk, base)
     bij = {}                                           # biome of a column, worked out when it's needed
     def biome(c):
         key = (c[4] & ~3, c[5] & ~3)                   # (once per 4 x 4 columns, as the fast drawer)
@@ -448,8 +487,9 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None):
 
     tor = bytearray(IW * IH)                           # torch pixels, kept apart: TORCH code where a torch is the
                                                        # nearest thing, 0 elsewhere
+    sprite_f = None                                    # (night) the light on the small shape being drawn
     def put(q, c):                                     # one opaque pixel
-        rgb[3 * q:3 * q + 3] = c; mask[q] = 255; wet[q] = 0; tor[q] = 0
+        rgb[3 * q:3 * q + 3] = scale3(c, sprite_f) if sprite_f else c; mask[q] = 255; wet[q] = 0; tor[q] = 0
 
     def blend(q, c, a, water=False):                   # one see-through pixel over what's drawn so far ("over",
         if water:                                      # premultiplied); water over water: always over what was
@@ -491,13 +531,20 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None):
 
     floor = ground_floor(cols)
     for (lx, lz), c in cols.items(): c.append(min(c[2], floor[lz * T + lx]))   # where its drawing starts
+    def kept_lo(n, c):
+        return min([c[6]] + [d[6] for d in (cols.get((n[0] + a, n[1] + b)) for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1))) if d])
     def kept(n, y):
         """The code at height y of the column at n, as far as the fast drawer keeps it: from the lowest start of it and
         its four neighbours to one over its top (0 outside that, or with no column there)."""
         c = cols.get(n)
         if c is None or y > min(127, c[3] + 1): return 0
-        lo = min([c[6]] + [d[6] for d in (cols.get((n[0] + a, n[1] + b)) for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1))) if d])
-        return c[1][y] if y >= lo else 0
+        return c[1][y] if y >= kept_lo(n, c) else 0
+    def lit(n, y):
+        """(night) The light at height y of the column at n, as the fast drawer keeps it: over what's kept is open
+        sky, under it dark."""
+        c = cols.get(n)
+        if c is None or y > min(127, c[3] + 1): return 0xF0
+        return light[n][y] if y >= kept_lo(n, c) else 0
     ST = SEE_THROUGH
     NEXT = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1))   # for the corner shadows
     for v in range(0, 1023):                           # back to front: x + z grows towards the viewer
@@ -519,37 +566,53 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None):
                 if b == 0: continue
                 p = ((lx + lz) - 2 * y + 254) * IW + X
                 if b in SMALL or b in FLOWERS:
-                    sprite(b, p); continue
+                    if night: sprite_f = night_f(lit((lx, lz), y))
+                    sprite(b, p); sprite_f = None; continue
                 if b in ST: continue
                 open1 = y > h1 or k1[y] in CLEAR       # the +x side
                 open2 = y > h2 or k2[y] in CLEAR       # the +z side
+                water_rgb, side1, side2, glass_rgb = WATER_RGB, (34, 68, 170), (28, 56, 140), GLASS_RGB
+                if night and (b in WATER or b == 20):  # at night, water and glass are lit by the light over them
+                    f = night_f(lit((lx, lz), y + 1))
+                    water_rgb, side1, side2, glass_rgb = (scale3(v, f) for v in (water_rgb, side1, side2, glass_rgb))
                 if b in WATER:
                     surface = not (y < 127 and col[y + 1] in WATER)
                     if surface:                        # the deeper, the less of the floor shows
                         d = y
                         while d > 0 and col[d] in WATER: d -= 1
                         a = 0.52 + min(y - d, 10) * 0.038
-                        for q in (p + 1, p + 2, p + IW, p + IW + 1, p + IW + 2, p + IW + 3): blend(q, WATER_RGB, a, True)
+                        for q in (p + 1, p + 2, p + IW, p + IW + 1, p + IW + 2, p + IW + 3): blend(q, water_rgb, a, True)
                     # its sides only where a known neighbour is open and not water (at the region's edge the
                     # neighbour is in the next region: no side, or it shows as a seam)
                     if c1 is not None and open1 and not (y <= h1 and c1[y] in WATER):
-                        for q in (p + 2 * IW + 2, p + 2 * IW + 3, p + 3 * IW + 2, p + 3 * IW + 3): blend(q, (34, 68, 170), 0.7, True)
+                        for q in (p + 2 * IW + 2, p + 2 * IW + 3, p + 3 * IW + 2, p + 3 * IW + 3): blend(q, side1, 0.7, True)
                     if c2 is not None and open2 and not (y <= h2 and c2[y] in WATER):
-                        for q in (p + 2 * IW, p + 2 * IW + 1, p + 3 * IW, p + 3 * IW + 1): blend(q, (28, 56, 140), 0.7, True)
+                        for q in (p + 2 * IW, p + 2 * IW + 1, p + 3 * IW, p + 3 * IW + 1): blend(q, side2, 0.7, True)
                     continue
                 if not (y == 127 or codes[y + 1] in CLEAR or open1 or open2): continue
                 if b == 20:                            # glass: tinted, see-through
                     for q, f in ((p + 1, 1), (p + 2, 1), (p + IW, 1), (p + IW + 1, 1), (p + IW + 2, 1), (p + IW + 3, 1),
                                  (p + 2 * IW, .8), (p + 2 * IW + 1, .8), (p + 3 * IW, .8), (p + 3 * IW + 1, .8),
                                  (p + 2 * IW + 2, .9), (p + 2 * IW + 3, .9), (p + 3 * IW + 2, .9), (p + 3 * IW + 3, .9)):
-                        blend(q, tuple(int(v * f) for v in GLASS_RGB), 0.38)
+                        blend(q, tuple(int(v * f) for v in glass_rgb), 0.38)
                     continue
                 top, side = (code_rgb(b, biome(c)),) * 2 if biomes and b in (2, 18) else (CODE_TOP[b], CODE_SIDE[b])
                 if b == 2 and y < 127 and codes[y + 1] == 78: side = CODE_SIDE[78]   # snowy grass: white sides
-                if b in HALF or b in FLAT_ON or b in STAIRS:
+                shaped = b in HALF or b in FLAT_ON or b in STAIRS
+                if night:                              # the top lit from above, each side by the block in front of it
+                    if shaped:                         # (too low to have a side of their own)
+                        ft = fl = fr = night_f(lit((lx, lz), y if b in FLAT_ON else y + 1))
+                    else:
+                        ft = night_f(lit((lx, lz), y + 1))
+                        fr = night_f(lit((lx + 1, lz), y) if f1 else lit((lx, lz), y + 1))
+                        fl = night_f(lit((lx, lz + 1), y) if f2 else lit((lx, lz), y + 1))
+                    nt, nl, nr = scale3(top, ft), scale3(shade(side, 0.70), fl), scale3(shade(side, 0.86), fr)
+                if shaped:
                     rows = HALF_LOOK if b in HALF else FLAT_LOOK if b in FLAT_ON else STAIR_LOOK[STAIR_VIEW[k][(b - C_WSTAIRS) & 3]]
-                    shape(p, rows, bytes(top), shade(side, 0.70), shade(side, 0.86)); continue
-                t2, t4, s4 = look(top, side)
+                    if night: shape(p, rows, nt, nl, nr)
+                    else: shape(p, rows, bytes(top), shade(side, 0.70), shade(side, 0.86))
+                    continue
+                t2, t4, s4 = (nt * 2, nt * 4, nl * 2 + nr * 2) if night else look(top, side)
                 q = p
                 rgb[3 * (p + 1):3 * (p + 3)] = t2; mask[p + 1:p + 3] = one2; wet[p + 1:p + 3] = zero2; tor[p + 1:p + 3] = zero2
                 p += IW; rgb[3 * p:3 * (p + 4)] = t4; mask[p:p + 4] = one4; wet[p:p + 4] = zero4; tor[p:p + 4] = zero4
@@ -571,9 +634,9 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None):
 
 
 def iso_job(job):
-    src, out, nether, k, rx, rz, seed = job
+    src, out, nether, k, rx, rz, seed, night = job
     if not os.path.exists(out):
-        rgb, mask, tor = draw_iso(src, nether, k, rx, rz, seed)
+        rgb, mask, tor = draw_iso(src, nether, k, rx, rz, seed, night)
         tmp = out + '.tmp'
         with open(tmp, 'wb') as f:
             for part in (mask, rgb, tor): f.write(zlib.compress(bytes(part), 1))
@@ -595,10 +658,10 @@ NONZERO = bytes([0] + [1] * 255)                       # alpha -> 0/1, to find t
 def iso_compose(regs, cache_of, out_dir, torch_dir):
     """Paste the regions' pictures into 512 px tiles, back to front: solid pixels copied, see-through ones (alpha
     1..254, rgb premultiplied) blended over what the regions behind left there. Torches go into their own see-through
-    tiles in torch_dir (only those with a torch), where anything a region nearer the viewer draws covers them.
-    Returns the tiles written, the extent and the torch tiles."""
+    tiles in torch_dir (only those with a torch), where anything a region nearer the viewer draws covers them; no
+    torch_dir: none (the night layers share the day's). Returns the tiles written, the extent and the torch tiles."""
     tiles, ttiles = {}, {}
-    bg = bg_for(layer_is_nether(os.path.dirname(os.path.normpath(out_dir))))   # out_dir is <layer>/0
+    bg = bg_of(os.path.dirname(os.path.normpath(out_dir)))   # out_dir is <layer>/0
     for rx, rz in sorted(regs, key=lambda r: (r[0] + r[1], r[0])):
         rgb, alpha, tor = iso_load(cache_of[(rx, rz)])
         X0 = (rx - rz) * 1024 - 1022; Y0 = (rx + rz) * 512 - 254
@@ -646,8 +709,8 @@ def iso_compose(regs, cache_of, out_dir, torch_dir):
     for (tx, ty), buf in tiles.items():
         png_write(os.path.join(out_dir, '%d_%d.png' % (tx, ty)), T, T, buf)
     torches = []
-    os.makedirs(torch_dir, exist_ok=True)
-    for (tx, ty), tb in ttiles.items():
+    if torch_dir: os.makedirs(torch_dir, exist_ok=True)
+    for (tx, ty), tb in ttiles.items() if torch_dir else ():
         if tb.count(0) == T * T: continue              # every torch here was covered later
         rgba = bytearray(T * T * 4)
         nz = tb.translate(NONZERO); i = nz.find(1)
@@ -677,7 +740,7 @@ def shrink(children, bg):
 def zoom_job(job):
     out, z, px, pz, kids = job
     data = {q: (png_read(os.path.join(out, str(z + 1), '%d_%d.png' % k)) if k else None) for q, k in kids.items()}
-    png_write(os.path.join(out, str(z), '%d_%d.png' % (px, pz)), T, T, shrink(data, bg_for(layer_is_nether(out))))
+    png_write(os.path.join(out, str(z), '%d_%d.png' % (px, pz)), T, T, shrink(data, bg_of(out)))
 
 
 def zoom_out(pool, out, tiles):
@@ -801,7 +864,7 @@ def build(a):
         print('  drawing with %s' % drawer, flush=True)
         try:
             r = subprocess.run([drawer, world, os.path.join(cache, 'c'), tiles_dir, '--png-level', str(a.png_level)]
-                               + (['--seed', str(seed)] if seed is not None else []))
+                               + (['--seed', str(seed)] if seed is not None else []) + (['--night'] if a.night else []))
         except OSError as e:                           # built for another machine, not executable, ...
             sys.exit("%s can't run here (%s). Build it again on this machine (see the README), or draw in Python "
                      "with --no-drawer." % (drawer, e.strerror or e))
@@ -861,25 +924,31 @@ def draw_python(a, world, regs, cache, day_dir, seed=None):
         for layer, w, hlayer in (('flat', 'overworld', 'height'), ('nether', 'nether', 'nether-height')):
             rs = regs[w]
             if not rs: continue
+            night = a.night and w == 'overworld'
             o = os.path.join(day_dir, layer); os.makedirs(os.path.join(o, '0'))
             ho = os.path.join(day_dir, hlayer, '0'); os.makedirs(ho)
-            jobs = [(p, os.path.join(o, '0', '%d_%d.png' % k), os.path.join(ho, '%d_%d.png' % k), w == 'nether', k[0], k[1], seed)
+            no = os.path.join(day_dir, 'flat-night')
+            if night: os.makedirs(os.path.join(no, '0'))
+            jobs = [(p, os.path.join(o, '0', '%d_%d.png' % k), os.path.join(ho, '%d_%d.png' % k),
+                     os.path.join(no, '0', '%d_%d.png' % k) if night else None, w == 'nether', k[0], k[1], seed)
                     for k, p in rs.items()]
             for _ in pool.imap_unordered(flat_job, jobs): pass
-            zoom_out(pool, o, set(rs))
-            layers[layer] = {'bounds': [min(r[0] for r in rs) * T, min(r[1] for r in rs) * T,
-                                        (max(r[0] for r in rs) + 1) * T, (max(r[1] for r in rs) + 1) * T]}
+            bounds = {'bounds': [min(r[0] for r in rs) * T, min(r[1] for r in rs) * T,
+                                 (max(r[0] for r in rs) + 1) * T, (max(r[1] for r in rs) + 1) * T]}
+            for name, d in ((layer, o),) + ((('flat-night', no),) if night else ()):
+                zoom_out(pool, d, set(rs))
+                layers[name] = bounds
             print('  %s: %d region(s)' % (layer, len(rs)), flush=True)
         # the isometric pictures: each region's picture per direction cached by its file's hash
         jobs = {}
         for base_name, w in (('iso', 'overworld'), ('nether-iso', 'nether')):
             rs = regs[w]
             if not rs: continue
-            for k in range(4):
-                layer = '%s%d' % (base_name, k)
-                cache_of = {turn_region(*key, k): os.path.join(cache, '%s-v%s-%s.bin' % (layer, VERSION, hashes[w][key])) for key in rs}
-                todo = [(rs[key], cache_of[turn_region(*key, k)], w == 'nether', k, key[0], key[1], seed) for key in rs
-                        if not os.path.exists(cache_of[turn_region(*key, k)])]
+            for k in range(8 if a.night and w == 'overworld' else 4):   # (4..7: the same at night)
+                layer = '%s%d%s' % (base_name, k & 3, '-night' if k >= 4 else '')
+                cache_of = {turn_region(*key, k & 3): os.path.join(cache, '%s-v%s-%s.bin' % (layer, VERSION, hashes[w][key])) for key in rs}
+                todo = [(rs[key], cache_of[turn_region(*key, k & 3)], w == 'nether', k & 3, key[0], key[1], seed, k >= 4) for key in rs
+                        if not os.path.exists(cache_of[turn_region(*key, k & 3)])]
                 jobs[layer] = (cache_of, todo)
         alljobs = [j for _, todo in jobs.values() for j in todo]
         print('  drawing %d region picture(s) (%d from the cache)...' % (len(alljobs), sum(len(c) for c, _ in jobs.values()) - len(alljobs)), flush=True)
@@ -887,12 +956,13 @@ def draw_python(a, world, regs, cache, day_dir, seed=None):
             if n % 10 == 0 or n == len(alljobs): print('    %d/%d' % (n, len(alljobs)), flush=True)
         for layer, (cache_of, todo) in jobs.items():
             o = os.path.join(day_dir, layer); os.makedirs(os.path.join(o, '0'))
+            night = layer.endswith('-night')
             tiles, bounds, torches = iso_compose(set(cache_of), cache_of, os.path.join(o, '0'),
-                                                 os.path.join(day_dir, layer + '-torches', '0'))
+                                                 None if night else os.path.join(day_dir, layer + '-torches', '0'))
             zoom_out(pool, o, tiles)
             print('  %s: %d tiles, %d with torches' % (layer, len(tiles), len(torches)), flush=True)
             layers[layer] = {'bounds': bounds}
-            layers[layer + '-torches'] = {'list': torches}   # zoom 0 only: too small to see further out
+            if not night: layers[layer + '-torches'] = {'list': torches}   # zoom 0 only: too small to see further out
             keep |= set(cache_of.values())
         for f in glob.glob(os.path.join(cache, '*.bin')):  # the cache keeps only this world's current regions
             if f not in keep: os.remove(f)
@@ -945,6 +1015,8 @@ def main():
     ap.add_argument('--spawn', help='X,Z to mark as spawn and start at (default: the world\'s spawn point)')
     ap.add_argument('--live', help='URL of a players.json for live player dots (see the README)')
     ap.add_argument('--no-player-count', action='store_true', help='hide the "Visitors" counter (players who ever joined)')
+    ap.add_argument('--night', action='store_true', help='draw the Overworld at night too, for the page\'s night switch '
+                    '(about twice the drawing, and a larger site)')
     ap.add_argument('--every', type=int, metavar='HOURS',
                     help='how often you redraw the map (1, 2, 3, 4, 6, 8, 12 or 24): shows "Next update" on the page')
     ap.add_argument('--at', metavar='HH:MM', help='with --every: the time of one of the redraws, in this computer\'s '

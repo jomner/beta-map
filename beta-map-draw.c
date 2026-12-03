@@ -6,10 +6,13 @@
  *   compilers (GCC 4 defaults to C89), and because in ISO C mode GCC doesn't fuse a multiply and an add into one
  *   rounding: fused, some see-through pixels come out 1 off from beta_map.py's. The pragmas below say the same.
  *
- *   beta-map-draw WORLD CACHE STORE [--png-level 0..9] [--seed N]
+ *   beta-map-draw WORLD CACHE STORE [--png-level 0..9] [--seed N] [--night]
  *
  * --seed: the world's seed (level.dat's RandomSeed), for grass and leaves in their biome's colour; without it they
  * all get one green.
+ * --night: the Overworld at night too (layers iso0-night..iso3-night and flat-night), lit by the light the world
+ * saves with its blocks: moonlight where the sky is open, and torches, lava, glowstone... Turning it on or off draws
+ * everything again.
  *
  * STORE gets the tiles (STORE/<layer>/<zoom>/<x>_<y>.png, the same layers as beta_map.py) and keeps them between
  * runs; CACHE keeps each region's drawing cut into tile pieces, and a list of the region files it drew (size, time
@@ -66,8 +69,11 @@
 
 static int png_level = 1;   /* (1, no PNG filter: measured on our tiles, the fastest, and no other fast choice is smaller) */
 /* Where there's no world: the game's own fog colour (Beta 1.7.3: the Overworld's daytime fog 0.753, 0.847, 1.0; the
-   Nether's 0.2, 0.03, 0.03), so the map's edges fade into it like the edge of view in game. The page uses the same. */
-static const unsigned char BGS[2][3] = {{192, 216, 255}, {51, 8, 8}};
+   Nether's 0.2, 0.03, 0.03), so the map's edges fade into it like the edge of view in game. The page uses the same.
+   The third, for the night layers: the Overworld's fog at midnight (the day's times 0.06, 0.06, 0.09). */
+static const unsigned char BGS[3][3] = {{192, 216, 255}, {51, 8, 8}, {11, 12, 22}};
+static int NIGHT_ON;        /* --night: draw the night layers too */
+static int NIGHT;           /* drawing the night now */
 
 /* ------------------------------------------------------------------ small helpers */
 static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(stderr, "out of memory (%lu bytes)\n", (unsigned long)n); exit(2); } return p; }
@@ -388,9 +394,11 @@ static int skip(int t, const unsigned char **pp, const unsigned char *e, int dep
     if (p > e) return -1;
     *pp = p; return 0;
 }
-/* Blocks (32768) and Data (16384) of a chunk's NBT; 0 if both found. */
-static int level_arrays(const unsigned char *p, const unsigned char *e, const unsigned char **blocks, const unsigned char **data) {
-    *blocks = *data = NULL;
+/* Blocks (32768) and Data (16384) of a chunk's NBT; 0 if both found. With --night, SkyLight and BlockLight (16384
+ * each) too, or NULL if missing. */
+static int level_arrays(const unsigned char *p, const unsigned char *e, const unsigned char **blocks, const unsigned char **data,
+                        const unsigned char **sky, const unsigned char **blk) {
+    *blocks = *data = *sky = *blk = NULL;
     if (e - p < 3 || p[0] != 10) return -1;
     size_t n = (size_t)p[1] << 8 | p[2]; p += 3 + n;
     if (p > e) return -1;
@@ -407,9 +415,11 @@ static int level_arrays(const unsigned char *p, const unsigned char *e, const un
             int32_t len = (int32_t)be32(p);
             if (n == 6 && !memcmp(name, "Blocks", 6) && len == 32768 && e - p >= 4 + 32768) *blocks = p + 4;
             if (n == 4 && !memcmp(name, "Data", 4) && len == 16384 && e - p >= 4 + 16384) *data = p + 4;
+            if (NIGHT_ON && n == 8 && !memcmp(name, "SkyLight", 8) && len == 16384 && e - p >= 4 + 16384) *sky = p + 4;
+            if (NIGHT_ON && n == 10 && !memcmp(name, "BlockLight", 10) && len == 16384 && e - p >= 4 + 16384) *blk = p + 4;
         }
         if (skip(ct, &p, e, 1)) return -1;
-        if (level && *blocks && *data) return 0;
+        if (level && *blocks && *data && (!NIGHT_ON || (*sky && *blk))) return 0;
     }
 }
 
@@ -422,14 +432,16 @@ static int level_arrays(const unsigned char *p, const unsigned char *e, const un
 typedef struct {
     FILE *f; long long len; unsigned char head[4096], *in, *out; size_t incap, cap;
     z_stream zraw, zany; int raw_ok, any_ok;
-    unsigned char *rows;                               /* KEEP_ROWS x 32 chunks x (Blocks 32768 + Data 16384) */
+    unsigned char *rows;                               /* KEEP_ROWS x 32 chunks x CHUNK_BYTES */
     unsigned char ok[KEEP_ROWS][32];
 } Reader;
-#define CHUNK_BYTES (32768 + 16384)
+/* Blocks 32768 + Data 16384, and with --night SkyLight and BlockLight, 16384 each */
+#define CHUNK_BYTES (NIGHT_ON ? 32768 + 3 * 16384 : 32768 + 16384)
 
-/* chunk i's Blocks and Data, or -1 (missing or broken: it stays blank, as in beta_map.py). zlib data (nearly all)
- * is unpacked raw, past its 2-byte header: zlib's checksum costs a tenth of the whole run otherwise. */
-static int chunk(Reader *r, int i, const unsigned char **blocks, const unsigned char **data) {
+/* chunk i's Blocks and Data (and light), or -1 (missing or broken: it stays blank, as in beta_map.py). zlib data
+ * (nearly all) is unpacked raw, past its 2-byte header: zlib's checksum costs a tenth of the whole run otherwise. */
+static int chunk(Reader *r, int i, const unsigned char **blocks, const unsigned char **data, const unsigned char **sky,
+                 const unsigned char **blk) {
     uint32_t loc = be32(r->head + 4 * i);
     if (!loc) return -1;
     long long off = (long long)(loc >> 8) * 4096;
@@ -467,7 +479,7 @@ static int chunk(Reader *r, int i, const unsigned char **blocks, const unsigned 
         if (s != Z_OK || (z->avail_in == 0 && z->avail_out != 0)) return -1;
         if (got > (64u << 20)) return -1;
     }
-    return level_arrays(r->out, r->out + got, blocks, data);
+    return level_arrays(r->out, r->out + got, blocks, data, sky, blk);
 }
 
 /* per column, index z * 512 + x (the region's own, unturned coordinates) */
@@ -479,8 +491,9 @@ typedef struct {                                    /* (together: drawing a colu
     unsigned char bi, bj;                            /* its biome, as the colour maps look it up (biome_rgb) */
 } Col;
 typedef struct {
-    Col *col; unsigned char *codes; size_t ncodes, capcodes;
+    Col *col; unsigned char *codes, *light; size_t ncodes, capcodes;   /* light (--night): sky << 4 | block, by codes */
     unsigned char *gr, *rowmin, *water;              /* ground (INF: no column), its min along x within NEAR, water top */
+    unsigned char *toplit;                           /* (--night) the light over each column's top block */
 } Columns;
 
 static int top_of(const unsigned char *col, int nether, int *hy_out) {
@@ -519,11 +532,15 @@ static void block_colour(const unsigned char *col, const unsigned char *data, in
 static void row_read(Reader *r, int q, int nether, int rx, int rz, Columns *c, unsigned char *flat, unsigned char *hp) {
     int slot = q % KEEP_ROWS;
     for (int cx = 0; cx < 32; cx++) {
-        const unsigned char *blocks, *data;
+        const unsigned char *blocks, *data, *sky, *blk;
         unsigned char *keep = r->rows + ((size_t)slot * 32 + cx) * CHUNK_BYTES;
         r->ok[slot][cx] = 0;
-        if (chunk(r, q * 32 + cx, &blocks, &data)) continue;
+        if (chunk(r, q * 32 + cx, &blocks, &data, &sky, &blk)) continue;
         memcpy(keep, blocks, 32768); memcpy(keep + 32768, data, 16384);
+        if (NIGHT_ON) {                                /* (none saved: open sky, no lamps) */
+            if (sky) memcpy(keep + 49152, sky, 16384); else memset(keep + 49152, 0xff, 16384);
+            if (blk) memcpy(keep + 65536, blk, 16384); else memset(keep + 65536, 0, 16384);
+        }
         r->ok[slot][cx] = 1;
         blocks = keep; data = keep + 32768;
         int ox = cx * 16, oz = q * 16;
@@ -548,6 +565,7 @@ static void row_read(Reader *r, int q, int nether, int rx, int rz, Columns *c, u
             c->gr[idx] = g;
             hp[3 * idx] = y; hp[3 * idx + 1] = 255; c->water[idx] = WATER[col[y]];
             block_colour(col, data, base, y, c->col[idx].bi, c->col[idx].bj, flat + 3 * idx);
+            if (NIGHT_ON) c->toplit[idx] = y < 127 ? (unsigned char)(nibble(blocks + 49152, base + y + 1) << 4 | nibble(blocks + 65536, base + y + 1)) : 0xF0;
         }
     }
     for (int z = q * 16; z < q * 16 + 16; z++) for (int x = 0; x < T; x++) {   /* the lowest ground along x */
@@ -584,8 +602,14 @@ static void row_codes(Reader *r, int q, Columns *c) {
             const unsigned char *col = blocks + base;
             int hi = imin(127, c->col[idx].up + 1), n = hi - lo + 1;
             c->col[idx].lo = lo; c->col[idx].hi = hi;
-            if (c->ncodes + n > c->capcodes) { c->capcodes = (c->ncodes + n) * 2; c->codes = xrealloc(c->codes, c->capcodes); }
+            if (c->ncodes + n > c->capcodes) {
+                c->capcodes = (c->ncodes + n) * 2; c->codes = xrealloc(c->codes, c->capcodes);
+                if (NIGHT_ON) c->light = xrealloc(c->light, c->capcodes);
+            }
             c->col[idx].off = (uint32_t)c->ncodes;
+            if (NIGHT_ON)
+                for (int y = lo; y <= hi; y++)
+                    c->light[c->ncodes + y - lo] = (unsigned char)(nibble(blocks + 49152, base + y) << 4 | nibble(blocks + 65536, base + y));
             unsigned char *o = c->codes + c->ncodes; c->ncodes += n;
             for (int y = lo; y <= hi; y++) {
                 int b = col[y], code = b;
@@ -602,7 +626,30 @@ static void row_codes(Reader *r, int q, Columns *c) {
     }
 }
 
-static void read_region(Reader *r, int nether, int rx, int rz, Columns *c, unsigned char *flat, unsigned char *hp) {
+/* ------------------------------------------------------------------ night (--night) */
+/* Each face is lit by the light the world saved in the block in front of it (sky << 4 | block light, 0..15 each):
+ * the sky's light is moonlight, a cool blue (full where the sky is open), and block light (torches, lava...) is the
+ * game's own brightness curve, a little warm; whichever is brighter. */
+static double GAME[16];                                /* the game's brightness for light 0..15 (Beta 1.7.3) */
+static void night_tables(void) {
+    for (int i = 0; i < 16; i++) { double f1 = 1.0 - i / 15.0; GAME[i] = (1.0 - f1) / (f1 * 3.0 + 1.0) * 0.95 + 0.05; }
+}
+static void night_f(int lv, double *f) {
+    static const double MOON[3] = {0.24, 0.29, 0.42}, WARM[3] = {1.0, 0.96, 0.88};
+    int sky = lv >> 4, blk = lv & 15, moon = sky - 11 < 0 ? 0 : sky - 11;
+    double m = moon / 4.0, b = blk ? GAME[blk] : 0;
+    for (int i = 0; i < 3; i++) { double a = MOON[i] * m, t = b * WARM[i]; f[i] = a > t ? a : t; }
+}
+static void scale3(const unsigned char *c, const double *f, unsigned char *o) { for (int i = 0; i < 3; i++) o[i] = sat((int)(c[i] * f[i])); }
+/* the light at height y of a column: over what's kept of it is open sky, under it dark */
+static int lit_at(const Columns *c, int idx, int y) {
+    if (idx < 0 || !c->col[idx].exists || y > c->col[idx].hi || y > 127) return 0xF0;
+    if (y < c->col[idx].lo) return 0;
+    return c->light[c->col[idx].off + y - c->col[idx].lo];
+}
+
+/* nflat (--night, the Overworld): the top-down picture at night, or NULL */
+static void read_region(Reader *r, int nether, int rx, int rz, Columns *c, unsigned char *flat, unsigned char *hp, unsigned char *nflat) {
     memset(c->col, 0, T * T * sizeof(Col)); memset(c->gr, INF, T * T); memset(c->water, 0, T * T);
     const unsigned char *BG = BGS[nether ? 1 : 0];
     for (int i = 0; i < T * T; i++) memcpy(flat + 3 * i, BG, 3);
@@ -623,16 +670,23 @@ static void read_region(Reader *r, int nether, int rx, int rz, Columns *c, unsig
         if (abs(dh) > 2) f = dh > 0 ? 1.24 : 0.72;
         for (int k = 0; k < 3; k++) { int v = (int)(flat[3 * p + k] * f); flat[3 * p + k] = v > 255 ? 255 : v; }
     }
+    if (nflat)                                         /* at night: lit by the light over the top block */
+        for (int p = 0; p < T * T; p++) {
+            if (!c->col[p].exists) { memcpy(nflat + 3 * p, BGS[2], 3); continue; }
+            double f[3]; night_f(c->toplit[p], f); scale3(flat + 3 * p, f, nflat + 3 * p);
+        }
 }
 
 /* ------------------------------------------------------------------ the isometric picture, one strip at a time */
 typedef struct { unsigned char *rgb, *mask, *wet, *under, *under_a, *tor; int s0, s1; } Strip;
 static Strip S;
+static int SPRITE_LIT; static double SPRITE_F[3];      /* at night: the light on the small shape being drawn */
 
 static inline void put(int row, int x, const unsigned char *c) {
     if (x < S.s0 || x >= S.s1) return;
     int q = row * SW + x - S.s0;
-    memcpy(S.rgb + 3 * q, c, 3); S.mask[q] = 255; S.wet[q] = 0; S.tor[q] = 0;
+    if (SPRITE_LIT) scale3(c, SPRITE_F, S.rgb + 3 * q); else memcpy(S.rgb + 3 * q, c, 3);
+    S.mask[q] = 255; S.wet[q] = 0; S.tor[q] = 0;
 }
 /* a solid block: the top (2 pixels, then 4) and two sides (2 x 2 each), straight into the strip when it's all inside */
 static void cube(int row, int X, const unsigned char *t, const unsigned char *l, const unsigned char *r) {
@@ -717,8 +771,8 @@ static inline int code_at(const Columns *c, int idx, int y) {
 }
 
 static void draw_strip(const Columns *c, int k) {
-    static const unsigned char WATER_RGB[3] = {34, 82, 214}, SIDE1[3] = {34, 68, 170}, SIDE2[3] = {28, 56, 140};
-    static const unsigned char GLASS_RGB[3] = {205, 232, 240};
+    static const unsigned char WATER0[3] = {34, 82, 214}, SIDE10[3] = {34, 68, 170}, SIDE20[3] = {28, 56, 140};
+    static const unsigned char GLASS0[3] = {205, 232, 240};
     int w = S.s1 - S.s0;
     for (int row = 0; row < IH; row++) {
         size_t q = (size_t)row * SW;
@@ -741,26 +795,37 @@ static void draw_strip(const Columns *c, int k) {
                 int b = code_at(c, idx, y);
                 if (!b) continue;
                 int row = (lx + lz) - 2 * y + 254;
-                if (SMALL[b] || b == 37 || b == 38) { sprite(b, row, X); continue; }
+                if (SMALL[b] || b == 37 || b == 38) {
+                    if (NIGHT) { night_f(lit_at(c, idx, y), SPRITE_F); SPRITE_LIT = 1; }
+                    sprite(b, row, X); SPRITE_LIT = 0; continue;
+                }
                 if (ST[b]) continue;
                 int b1 = y <= h1 ? code_at(c, i1, y) : 0, b2 = y <= h2 ? code_at(c, i2, y) : 0;
                 int open1 = y > h1 || CLEAR[b1], open2 = y > h2 || CLEAR[b2];
+                /* at night, water and glass are lit by the light over them */
+                unsigned char WATER_RGB[3], SIDE1[3], SIDE2[3], GLASS_RGB[3];
+                const unsigned char *water_rgb = WATER0, *side1 = SIDE10, *side2 = SIDE20, *glass_rgb = GLASS0;
+                if (NIGHT && (WATER[b] || b == 20)) {
+                    double f[3]; night_f(lit_at(c, idx, y + 1), f);
+                    scale3(WATER0, f, WATER_RGB); scale3(SIDE10, f, SIDE1); scale3(SIDE20, f, SIDE2); scale3(GLASS0, f, GLASS_RGB);
+                    water_rgb = WATER_RGB; side1 = SIDE1; side2 = SIDE2; glass_rgb = GLASS_RGB;
+                }
                 if (WATER[b]) {
                     if (b >= C_SURF && b <= C_SURF + 10) {   /* the surface: the deeper, the less of the floor shows */
                         double a = 0.52 + (b - C_SURF) * 0.038;
-                        blend(row, X + 1, WATER_RGB, a, 1); blend(row, X + 2, WATER_RGB, a, 1);
-                        for (int x = 0; x < 4; x++) blend(row + 1, X + x, WATER_RGB, a, 1);
+                        blend(row, X + 1, water_rgb, a, 1); blend(row, X + 2, water_rgb, a, 1);
+                        for (int x = 0; x < 4; x++) blend(row + 1, X + x, water_rgb, a, 1);
                     }
                     if (e1 && open1 && !(y <= h1 && WATER[b1]))
-                        { blend(row + 2, X + 2, SIDE1, 0.7, 1); blend(row + 2, X + 3, SIDE1, 0.7, 1); blend(row + 3, X + 2, SIDE1, 0.7, 1); blend(row + 3, X + 3, SIDE1, 0.7, 1); }
+                        { blend(row + 2, X + 2, side1, 0.7, 1); blend(row + 2, X + 3, side1, 0.7, 1); blend(row + 3, X + 2, side1, 0.7, 1); blend(row + 3, X + 3, side1, 0.7, 1); }
                     if (e2 && open2 && !(y <= h2 && WATER[b2]))
-                        { blend(row + 2, X, SIDE2, 0.7, 1); blend(row + 2, X + 1, SIDE2, 0.7, 1); blend(row + 3, X, SIDE2, 0.7, 1); blend(row + 3, X + 1, SIDE2, 0.7, 1); }
+                        { blend(row + 2, X, side2, 0.7, 1); blend(row + 2, X + 1, side2, 0.7, 1); blend(row + 3, X, side2, 0.7, 1); blend(row + 3, X + 1, side2, 0.7, 1); }
                     continue;
                 }
                 if (!(y == 127 || CLEAR[code_at(c, idx, y + 1)] || open1 || open2)) continue;
                 if (b == 20) {                         /* glass: tinted, see-through */
                     unsigned char g1[3], g8[3], g9[3];
-                    for (int i = 0; i < 3; i++) { g1[i] = GLASS_RGB[i]; g8[i] = (int)(GLASS_RGB[i] * .8); g9[i] = (int)(GLASS_RGB[i] * .9); }
+                    for (int i = 0; i < 3; i++) { g1[i] = glass_rgb[i]; g8[i] = (int)(glass_rgb[i] * .8); g9[i] = (int)(glass_rgb[i] * .9); }
                     blend(row, X + 1, g1, 0.38, 0); blend(row, X + 2, g1, 0.38, 0);
                     for (int x = 0; x < 4; x++) blend(row + 1, X + x, g1, 0.38, 0);
                     blend(row + 2, X, g8, 0.38, 0); blend(row + 2, X + 1, g8, 0.38, 0); blend(row + 3, X, g8, 0.38, 0); blend(row + 3, X + 1, g8, 0.38, 0);
@@ -774,6 +839,18 @@ static void draw_strip(const Columns *c, int k) {
                     t = bt; l = bl; r = br;
                 }
                 if (b == 2 && code_at(c, idx, y + 1) == 78) { l = CODE_L[78]; r = CODE_R[78]; }   /* snowy grass: white sides */
+                unsigned char nt[3], nl[3], nr[3];
+                if (NIGHT) {                           /* the top lit from above, each side by the block in front of it */
+                    double ft[3], fl[3], fr[3];
+                    if (HALF[b] || FLAT_ON[b] || STAIRS[b]) {   /* (too low to have a side of their own) */
+                        night_f(lit_at(c, idx, FLAT_ON[b] ? y : y + 1), ft); memcpy(fl, ft, sizeof ft); memcpy(fr, ft, sizeof ft);
+                    } else {
+                        night_f(lit_at(c, idx, y + 1), ft);
+                        night_f(e1 ? lit_at(c, i1, y) : lit_at(c, idx, y + 1), fr);
+                        night_f(e2 ? lit_at(c, i2, y) : lit_at(c, idx, y + 1), fl);
+                    }
+                    scale3(t, ft, nt); scale3(l, fl, nl); scale3(r, fr, nr); t = nt; l = nl; r = nr;
+                }
                 if (HALF[b]) { shape(row, X, "....", ".TT.", "TTTT", "LLRR", t, l, r); continue; }
                 if (FLAT_ON[b]) { shape(row, X, "....", "....", ".TT.", "TTTT", t, l, r); continue; }
                 if (STAIRS[b]) {                       /* the high half's side, turned for this view */
@@ -933,6 +1010,10 @@ static void region_origin(int rx, int rz, int k, int *trx, int *trz, int *X0, in
 static Region *R; static int NR, CAPR;
 static const char *WNAME[2] = {"overworld", "nether"};
 static const char *ISO[2] = {"iso", "nether-iso"}, *FLAT[2] = {"flat", "nether"}, *HEIGHT[2] = {"height", "nether-height"};
+#define NIGHT_FLAT "flat-night"
+/* views 0..3, and 4..7 the same at night (the Overworld, with --night) */
+static void iso_layer(char *out, size_t n, int w, int k) { snprintf(out, n, k >= 4 ? "%s%d-night" : "%s%d", ISO[w], k & 3); }
+static int views(int w) { return NIGHT_ON && w == 0 ? 8 : 4; }
 
 static void find_regions(const char *world) {
     for (int w = 0; w < 2; w++) {
@@ -1013,7 +1094,7 @@ static int tile_read_rgb(const char *layer, int z, int x, int y, unsigned char *
     return png_read_rgb(p, px, T, T);
 }
 
-/* the tiles a region's picture covers in view k */
+/* the tiles a region's picture covers in view k (0..3) */
 static void iso_tiles(const Region *g, int k, TileSet *s) {
     int rx, rz, X0, Y0; region_origin(g->rx, g->rz, k, &rx, &rz, &X0, &Y0);
     for (int ty = floordiv(Y0, T); ty <= floordiv(Y0 + IH - 1, T); ty++)
@@ -1027,18 +1108,19 @@ static int cmp_order(const void *a, const void *b) {
     return p->key0 != q->key0 ? (p->key0 < q->key0 ? -1 : 1) : p->key1 != q->key1 ? (p->key1 < q->key1 ? -1 : 1) : 0;
 }
 /* tile (tx, ty) of view k from the pieces of the regions over it, back to front, into buf; written (or removed if
- * nothing's there), with its torch layer. 1 if it has anything. */
+ * nothing's there), with its torch layer. 1 if it has anything. View k + 4: view k at night (the same torches). */
 static int compose_tile(int w, int k, int tx, int ty, unsigned char *buf, unsigned char *tb, unsigned char *planes, unsigned char *rgba) {
     Order *ord = xmalloc((NR + 1) * sizeof(Order)); int n = 0;
+    const unsigned char *BG = k >= 4 ? BGS[2] : BGS[w];
     for (int i = 0; i < NR; i++) {
         const Region *g = &R[i];
         if (g->w != w || g->gone) continue;
-        int rx, rz, X0, Y0; region_origin(g->rx, g->rz, k, &rx, &rz, &X0, &Y0);
+        int rx, rz, X0, Y0; region_origin(g->rx, g->rz, k & 3, &rx, &rz, &X0, &Y0);
         if (X0 + IW <= tx * T || X0 >= (tx + 1) * T || Y0 + IH <= ty * T || Y0 >= (ty + 1) * T) continue;
         ord[n].i = i; ord[n].key0 = rx + rz; ord[n].key1 = rx; n++;
     }
     qsort(ord, n, sizeof(Order), cmp_order);
-    for (int i = 0; i < T * T; i++) memcpy(buf + 3 * i, BGS[w], 3);
+    for (int i = 0; i < T * T; i++) memcpy(buf + 3 * i, BG, 3);
     memset(tb, 0, T * T);
     int drawn = 0;
     for (int o = 0; o < n; o++) {
@@ -1065,8 +1147,9 @@ static int compose_tile(int w, int k, int tx, int ty, unsigned char *buf, unsign
     }
     free(ord);
     char layer[64];
-    snprintf(layer, sizeof layer, "%s%d", ISO[w], k);
+    iso_layer(layer, sizeof layer, w, k);
     if (drawn) tile_write(layer, 0, tx, ty, buf, 0); else tile_remove(layer, 0, tx, ty);
+    if (k >= 4) return drawn;
     snprintf(layer, sizeof layer, "%s%d-torches", ISO[w], k);
     int any = 0;
     static const unsigned char TORCH[4][4] = {{0, 0, 0, 0}, {255, 214, 80, 255}, {200, 40, 30, 255}, {100, 75, 45, 255}};
@@ -1158,9 +1241,10 @@ static void summary(void) {
         }
         if (!n) continue;
         fprintf(f, "%s\"%s\": {\"bounds\": [%d, %d, %d, %d]}", first ? "" : ", ", FLAT[w], x0 * T, z0 * T, (x1 + 1) * T, (z1 + 1) * T);
+        if (views(w) > 4) fprintf(f, ", \"%s\": {\"bounds\": [%d, %d, %d, %d]}", NIGHT_FLAT, x0 * T, z0 * T, (x1 + 1) * T, (z1 + 1) * T);
         first = 0;
-        for (int k = 0; k < 4; k++) {
-            char layer[64]; int *xy; snprintf(layer, sizeof layer, "%s%d", ISO[w], k);
+        for (int k = 0; k < views(w); k++) {
+            char layer[64]; int *xy; iso_layer(layer, sizeof layer, w, k);
             int m = list_tiles(layer, &xy);
             if (m) {
                 int a = xy[0], b = xy[1], c = xy[0], d = xy[1];
@@ -1168,6 +1252,7 @@ static void summary(void) {
                 fprintf(f, ", \"%s\": {\"bounds\": [%d, %d, %d, %d]}", layer, a * T, b * T, (c + 1) * T, (d + 1) * T);
             } else fprintf(f, ", \"%s\": {\"bounds\": null}", layer);
             free(xy);
+            if (k >= 4) continue;
             snprintf(layer, sizeof layer, "%s%d-torches", ISO[w], k);
             m = list_tiles(layer, &xy);
             char **names = xmalloc((m + 1) * sizeof(char *));
@@ -1195,8 +1280,12 @@ static void each_layer(void (*fn)(const char *, int)) {
             for (int z = 0; z >= MINZ; z--) fn(layer, z);
             snprintf(layer, sizeof layer, "%s%d-torches", ISO[w], k);
             for (int z = 0; z >= MINZ; z--) fn(layer, z);
+            if (w) continue;                           /* the night layers, drawn or not (so they go when it's off) */
+            iso_layer(layer, sizeof layer, w, k + 4);
+            for (int z = 0; z >= MINZ; z--) fn(layer, z);
         }
     }
+    for (int z = 0; z >= MINZ; z--) fn(NIGHT_FLAT, z);
 }
 /* the tile file names (x_y.png) in a folder: fn(folder, name) for each */
 static void each_png(const char *dir, void (*fn)(const char *, const char *, const char *, int), const char *layer, int z) {
@@ -1258,13 +1347,14 @@ static void first_line(const char *path, char *out, size_t n) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "usage: beta-map-draw WORLD CACHE STORE [--png-level 0..9] [--seed N]\n(run by beta_map.py)\n"); return 1; }
-    for (int i = 4; i + 1 < argc; i++) {
-        if (!strcmp(argv[i], "--png-level")) png_level = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--seed")) biome_init(strtoll(argv[++i], NULL, 10));   /* the world's: biome colours */
+    if (argc < 4) { fprintf(stderr, "usage: beta-map-draw WORLD CACHE STORE [--png-level 0..9] [--seed N] [--night]\n(run by beta_map.py)\n"); return 1; }
+    for (int i = 4; i < argc; i++) {
+        if (!strcmp(argv[i], "--png-level") && i + 1 < argc) png_level = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--seed") && i + 1 < argc) biome_init(strtoll(argv[++i], NULL, 10));   /* the world's: biome colours */
+        else if (!strcmp(argv[i], "--night")) NIGHT_ON = 1;
     }
     if (png_level < 0 || png_level > 9) png_level = 1;
-    tables();
+    tables(); night_tables();
     snprintf(CACHE, sizeof CACHE, "%s", argv[2]); snprintf(STORE, sizeof STORE, "%s", argv[3]);
     snprintf(STAGE, sizeof STAGE, "%s/.next", STORE);
     mkdirs(CACHE); mkdirs(STORE);
@@ -1276,7 +1366,8 @@ int main(int argc, char **argv) {
     char statep[1200], markp[1200], head[256], mark[256], want[64];
     snprintf(statep, sizeof statep, "%s/state.txt", CACHE); snprintf(markp, sizeof markp, "%s/.drawn", STORE);
     first_line(statep, head, sizeof head); first_line(markp, mark, sizeof mark);
-    snprintf(want, sizeof want, "beta-map-draw " DRAW_VERSION " run ");
+    const char *ver = NIGHT_ON ? DRAW_VERSION "n" : DRAW_VERSION;   /* (night on or off: everything is drawn again) */
+    snprintf(want, sizeof want, "beta-map-draw %s run ", ver);
     int same_version = head[0] && !strncmp(head, want, strlen(want)) && !strcmp(head, mark);
     FILE *sf = same_version ? fopen(statep, "r") : NULL;
     if (sf) {
@@ -1304,7 +1395,7 @@ int main(int argc, char **argv) {
         if (R[i].dirty == KEEP) R[i].dirty = DRAW;     /* not in the record: new */
         else if (R[i].dirty == SAME_FILE) {            /* unchanged, if its pieces are all there */
             R[i].dirty = KEEP;
-            for (int k = 0; k < 4; k++) {
+            for (int k = 0; k < views(R[i].w); k++) {
                 char p[1200]; pieces_path(p, sizeof p, &R[i], k);
                 FILE *t = fopen(p, "rb");
                 if (t) fclose(t); else R[i].dirty = DRAW;
@@ -1324,13 +1415,16 @@ int main(int argc, char **argv) {
         for (int k = 0; k < 4; k++) {
             snprintf(d, sizeof d, "%s/%s%d/0", STORE, ISO[w], k); mkdirs(d);
             snprintf(d, sizeof d, "%s/%s%d-torches/0", STORE, ISO[w], k); mkdirs(d);
+            if (k + 4 < views(w)) { char layer[64]; iso_layer(layer, sizeof layer, w, k + 4); snprintf(d, sizeof d, "%s/%s/0", STORE, layer); mkdirs(d); }
         }
     }
+    if (NIGHT_ON) { char d[1200]; snprintf(d, sizeof d, "%s/%s/0", STORE, NIGHT_FLAT); mkdirs(d); }
     TileSet iso_dirty[2][4] = {{{0}}}, flat_dirty[2] = {{0}};
     Columns c = {0};
     c.col = xmalloc(T * T * sizeof(Col));
-    c.gr = xmalloc(T * T); c.rowmin = xmalloc(T * T); c.water = xmalloc(T * T);
+    c.gr = xmalloc(T * T); c.rowmin = xmalloc(T * T); c.water = xmalloc(T * T); c.toplit = xmalloc(T * T);
     unsigned char *flat = xmalloc(3 * T * T), *hp = xmalloc(3 * T * T), *tmp = xmalloc(PIECE_MAX);
+    unsigned char *nflat = NIGHT_ON ? xmalloc(3 * T * T) : NULL;
     S.rgb = xmalloc(3 * (size_t)SW * IH); S.mask = xmalloc((size_t)SW * IH); S.wet = xmalloc((size_t)SW * IH);
     S.under = xmalloc(3 * (size_t)SW * IH); S.under_a = xmalloc((size_t)SW * IH); S.tor = xmalloc((size_t)SW * IH);
     Reader rd = {0}; rd.rows = xmalloc((size_t)KEEP_ROWS * 32 * CHUNK_BYTES);
@@ -1345,35 +1439,40 @@ int main(int argc, char **argv) {
                 || fread(rd.head, 1, 4096, rd.f) != 4096) { if (rd.f) fclose(rd.f); rd.f = NULL; g->gone = 1; }
         }
         if (g->gone) {
-            for (int k = 0; k < 4; k++) { iso_tiles(g, k, &iso_dirty[g->w][k]); pieces_path(p, sizeof p, g, k); remove(p); }
+            for (int k = 0; k < 8; k++) { if (k < 4) iso_tiles(g, k, &iso_dirty[g->w][k]); pieces_path(p, sizeof p, g, k); remove(p); }
             ts_add(&flat_dirty[g->w], g->rx, g->rz);
             tile_remove(FLAT[g->w], 0, g->rx, g->rz); tile_remove(HEIGHT[g->w], 0, g->rx, g->rz);
+            if (views(g->w) > 4) tile_remove(NIGHT_FLAT, 0, g->rx, g->rz);
             done++; continue;
         }
         uint64_t h = fnv(rd.f);
         int drawn_before = 1;
-        for (int k = 0; k < 4 && drawn_before; k++) { pieces_path(p, sizeof p, g, k); FILE *t = fopen(p, "rb"); if (t) fclose(t); else drawn_before = 0; }
+        for (int k = 0; k < views(g->w) && drawn_before; k++) { pieces_path(p, sizeof p, g, k); FILE *t = fopen(p, "rb"); if (t) fclose(t); else drawn_before = 0; }
         if (g->dirty == CHECK && h == g->hash && drawn_before) { g->dirty = KEEP; fclose(rd.f); rd.f = NULL; done++; continue; }
         g->hash = h; g->dirty = DRAW;
         printf("  drawing %s r.%d.%d (%d/%d)\n", WNAME[g->w], g->rx, g->rz, ++done, todo); fflush(stdout);
-        read_region(&rd, g->w == 1, g->rx, g->rz, &c, flat, hp);
+        int night = views(g->w) > 4;
+        read_region(&rd, g->w == 1, g->rx, g->rz, &c, flat, hp, night ? nflat : NULL);
         fclose(rd.f); rd.f = NULL;
         tile_write(FLAT[g->w], 0, g->rx, g->rz, flat, 0);
         tile_write(HEIGHT[g->w], 0, g->rx, g->rz, hp, 0);
+        if (night) tile_write(NIGHT_FLAT, 0, g->rx, g->rz, nflat, 0);
         ts_add(&flat_dirty[g->w], g->rx, g->rz);
-        for (int k = 0; k < 4; k++) {
-            int rx, rz, X0, Y0; region_origin(g->rx, g->rz, k, &rx, &rz, &X0, &Y0);
+        for (int k = 0; k < views(g->w); k++) {        /* (4..7: the same views at night) */
+            int rx, rz, X0, Y0; region_origin(g->rx, g->rz, k & 3, &rx, &rz, &X0, &Y0);
             Pieces ps = {0};
-            for (int s = 0; s < 5; s++) { S.s0 = S0[s]; S.s1 = S1[s]; draw_strip(&c, k); cut_strip(&ps, X0, Y0, tmp); }
+            NIGHT = k >= 4;
+            for (int s = 0; s < 5; s++) { S.s0 = S0[s]; S.s1 = S1[s]; draw_strip(&c, k & 3); cut_strip(&ps, X0, Y0, tmp); }
+            NIGHT = 0;
             pieces_path(p, sizeof p, g, k);
             if (save_pieces(p, &ps)) { fprintf(stderr, "can't write %s\n", p); return 1; }
             free(ps.p); free(ps.data);
-            iso_tiles(g, k, &iso_dirty[g->w][k]);
+            if (k < 4) iso_tiles(g, k, &iso_dirty[g->w][k]);
         }
     }
     if (rd.raw_ok) inflateEnd(&rd.zraw);
     if (rd.any_ok) inflateEnd(&rd.zany);
-    free(rd.in); free(rd.out); free(rd.rows); free(c.codes); free(c.gr); free(c.rowmin); free(c.water);
+    free(rd.in); free(rd.out); free(rd.rows); free(c.codes); free(c.light); free(c.gr); free(c.rowmin); free(c.water); free(c.toplit);
     free(S.rgb); free(S.mask); free(S.wet); free(S.under); free(S.under_a); free(S.tor);
     free(c.col);
 
@@ -1389,14 +1488,22 @@ int main(int argc, char **argv) {
                 zoom_feed(0, x, y, tile_read_rgb(FLAT[w], 0, x, y, flat) ? NULL : flat);
             }
             zoom_end();
+            if (views(w) > 4) {
+                zoom_start(NIGHT_FLAT, BGS[2]);
+                for (int i = 0; i < flat_dirty[w].n; i++) {
+                    int x = flat_dirty[w].xy[2 * i], y = flat_dirty[w].xy[2 * i + 1];
+                    zoom_feed(0, x, y, tile_read_rgb(NIGHT_FLAT, 0, x, y, flat) ? NULL : flat);
+                }
+                zoom_end();
+            }
         }
-        for (int k = 0; k < 4; k++) {
-            TileSet *s = &iso_dirty[w][k];
+        for (int k = 0; k < views(w); k++) {
+            TileSet *s = &iso_dirty[w][k & 3];
             if (!s->n) continue;
-            zorder(s);
-            char layer[64]; snprintf(layer, sizeof layer, "%s%d", ISO[w], k);
+            if (k < 4) zorder(s);
+            char layer[64]; iso_layer(layer, sizeof layer, w, k);
             printf("  %s: %d tile(s) to redo\n", layer, s->n); fflush(stdout);
-            zoom_start(layer, BGS[w]);
+            zoom_start(layer, k >= 4 ? BGS[2] : BGS[w]);
             for (int i = 0; i < s->n; i++) {
                 int x = s->xy[2 * i], y = s->xy[2 * i + 1];
                 zoom_feed(0, x, y, compose_tile(w, k, x, y, buf, tb, tmp, rgba) ? buf : NULL);
@@ -1405,7 +1512,7 @@ int main(int argc, char **argv) {
         }
     }
     for (int d = 0; d < -MINZ; d++) free(Z.px[d]);
-    free(buf); free(tb); free(rgba); free(flat); free(hp); free(tmp); free(png_buf);
+    free(buf); free(tb); free(rgba); free(flat); free(nflat); free(hp); free(tmp); free(png_buf);
     for (int w = 0; w < 2; w++) { free(flat_dirty[w].xy); for (int k = 0; k < 4; k++) free(iso_dirty[w][k].xy); }
 
     /* everything's drawn: the staged tiles go into place, then the record and the tiles' mark, with a new run id
@@ -1413,7 +1520,7 @@ int main(int argc, char **argv) {
      * match, so the next run starts over) */
     each_layer(commit_dir);
     char line[128], tmpstate[1300];
-    snprintf(line, sizeof line, "beta-map-draw " DRAW_VERSION " run %lx-%lx\n", (unsigned long)time(NULL), (unsigned long)clock());
+    snprintf(line, sizeof line, "beta-map-draw %s run %lx-%lx\n", ver, (unsigned long)time(NULL), (unsigned long)clock());
     snprintf(tmpstate, sizeof tmpstate, "%s.tmp", statep);
     sf = fopen(tmpstate, "w");
     if (!sf) { fprintf(stderr, "can't write %s\n", tmpstate); return 1; }
