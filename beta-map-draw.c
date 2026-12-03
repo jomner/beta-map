@@ -56,8 +56,8 @@
 #define MKDIR(p) mkdir(p, 0755)
 #endif
 
-#define DRAW_VERSION "c6"   /* bump when the drawing or the cache changes: everything is redrawn (c6: block kinds,
-                               biome colours, slab and stair shapes, corner shadows) */
+#define DRAW_VERSION "c7"   /* bump when the drawing or the cache changes: everything is redrawn (c6: block kinds,
+                               biome colours, slab and stair shapes, corner shadows; c7: night sides facing slabs) */
 #define MAX_REGION 100000   /* region coordinates beyond this (the world border is at 58,594) are ignored */
 #define T 512
 #define IW 2048
@@ -846,8 +846,11 @@ static void draw_strip(const Columns *c, int k) {
                         night_f(lit_at(c, idx, FLAT_ON[b] ? y : y + 1), ft); memcpy(fl, ft, sizeof ft); memcpy(fr, ft, sizeof ft);
                     } else {
                         night_f(lit_at(c, idx, y + 1), ft);
-                        night_f(e1 ? lit_at(c, i1, y) : lit_at(c, idx, y + 1), fr);
-                        night_f(e2 ? lit_at(c, i2, y) : lit_at(c, idx, y + 1), fl);
+                        /* (a slab or farmland in front keeps no light of its own in Beta: then the light over it) */
+                        int l1 = e1 ? lit_at(c, i1, y) : lit_at(c, idx, y + 1), l2 = e2 ? lit_at(c, i2, y) : lit_at(c, idx, y + 1);
+                        if (e1 && b1 && !l1) l1 = lit_at(c, i1, y + 1);
+                        if (e2 && b2 && !l2) l2 = lit_at(c, i2, y + 1);
+                        night_f(l1, fr); night_f(l2, fl);
                     }
                     scale3(t, ft, nt); scale3(l, fl, nl); scale3(r, fr, nr); t = nt; l = nl; r = nr;
                 }

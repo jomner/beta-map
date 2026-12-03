@@ -604,8 +604,12 @@ def draw_iso(path, nether=False, k=0, rx=0, rz=0, seed=None, night=False):
                         ft = fl = fr = night_f(lit((lx, lz), y if b in FLAT_ON else y + 1))
                     else:
                         ft = night_f(lit((lx, lz), y + 1))
-                        fr = night_f(lit((lx + 1, lz), y) if f1 else lit((lx, lz), y + 1))
-                        fl = night_f(lit((lx, lz + 1), y) if f2 else lit((lx, lz), y + 1))
+                        # (a slab or farmland in front keeps no light of its own in Beta: then the light over it)
+                        l1 = lit((lx + 1, lz), y) if f1 else lit((lx, lz), y + 1)
+                        l2 = lit((lx, lz + 1), y) if f2 else lit((lx, lz), y + 1)
+                        if f1 and y <= h1 and k1[y] and not l1: l1 = lit((lx + 1, lz), y + 1)
+                        if f2 and y <= h2 and k2[y] and not l2: l2 = lit((lx, lz + 1), y + 1)
+                        fr, fl = night_f(l1), night_f(l2)
                     nt, nl, nr = scale3(top, ft), scale3(shade(side, 0.70), fl), scale3(shade(side, 0.86), fr)
                 if shaped:
                     rows = HALF_LOOK if b in HALF else FLAT_LOOK if b in FLAT_ON else STAIR_LOOK[STAIR_VIEW[k][(b - C_WSTAIRS) & 3]]
