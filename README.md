@@ -94,6 +94,7 @@ Don't edit `index.html`. Each run copies a fresh `index.html` into the site, and
 Put your changes in `custom.css` and `custom.js` in the site folder (next to `index.html`). The page loads them if
 they're there, and beta-map never writes or replaces them, so they survive every run and every update. CSS can
 restyle anything (colours, sizes, hiding a panel); `custom.js` runs after the page is set up, for anything else.
+A `favicon.png` there is the tab's icon (any size; a square of 64 x 64 scales down cleanly).
 
 ## Put the map on GitHub Pages
 
