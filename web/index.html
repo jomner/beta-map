@@ -411,7 +411,9 @@
     tileSize: m.tile, minNativeZoom: m.minZoom, maxNativeZoom: 0, noWrap: true,
     bounds: boundsOf(m.layers[name] && m.layers[name].bounds), errorTileUrl: BLANK, keepBuffer: 4 }, extra));
 
-  const map = L.map('map', { crs: L.CRS.Simple, minZoom: m.minZoom, maxZoom: 3, zoomSnap: 1, attributionControl: false });
+  // (zoomAnimationThreshold: a place's name clicked from far out zooms in one glide too, not a jump)
+  const map = L.map('map', { crs: L.CRS.Simple, minZoom: m.minZoom, maxZoom: 3, zoomSnap: 1, zoomAnimationThreshold: 8,
+    attributionControl: false });
   const MINI_OUT = 3;                                  // the minimap goes this much further out than the tiles
   const mini = L.map('mini', { crs: L.CRS.Simple, minZoom: m.minZoom - MINI_OUT, maxZoom: 2, zoomControl: false, attributionControl: false,
     dragging: false, scrollWheelZoom: false, doubleClickZoom: false, boxZoom: false, keyboard: false, touchZoom: false });
@@ -531,12 +533,8 @@
         icon: L.divIcon({ className: 'place', iconSize: [0, 0], html: '<i></i><span></span>' }) })
         .bindTooltip(p.x + ', ' + p.z, { direction: 'bottom', offset: [0, 6] }).addTo(marks);   // under the dot: the name is above it already
       mk.getElement().querySelector('span').textContent = p.name;
-      mk.on('click', () => {                            // click the name or the dot: glide there, a step closer (at least zoom 1)
-        unwatch();
-        target = [p.x, p.z]; targetLL = toLL(p.x, p.z, p.y ?? WORLDS[w].ground);
-        map.flyTo(targetLL, Math.max(top ? 1 + TOP_ZOOM : 1, Math.min(map.getMaxZoom(), map.getZoom() + 1)), { duration: 0.8 });
-        map.once('moveend', () => { targetLL = map.getCenter(); });
-      });
+      // click the name or the dot: there, at zoom 1 (closer stays closer; again does nothing)
+      mk.on('click', () => goTo(p.x, p.z, toLL(p.x, p.z, p.y ?? WORLDS[w].ground), Math.max(map.getZoom(), top ? 1 + TOP_ZOOM : 1)));
     }
     showButtons();
     if (prefs.top !== top) { prefs.top = top; savePrefs(); }
@@ -927,14 +925,23 @@
     if (outline) outline.setLatLngs(pts);
     else outline = L.polygon(pts, { color: '#fff', weight: 1.5, fill: false, interactive: false }).addTo(mini);
   }
-  // the minimap: glide there (same view, so just a pan)
-  mini.on('click', async e => {
+  // Go to a spot (a place's name, the minimap) the way the map's own controls move: a zoom is one step of the zoom
+  // buttons' and the wheel's kind (0.25 s, whole sizes only), and at the same zoom a short pan, or a jump when it's
+  // further than the screen (a long pan only shows tiles that aren't loaded yet). Not Leaflet's flyTo: it zooms out
+  // and back in on the way, through in-between sizes that stretch the blocks.
+  function goTo(x, z, ll, zoom) {
     unwatch();
-    const x = Math.floor(e.latlng.lng), z = Math.floor(-e.latlng.lat);
-    const y = await heightNow(x, z);
-    target = [x, z]; targetLL = toLL(x, z, y);
-    map.flyTo(targetLL, map.getZoom(), { duration: 0.6 });
+    zoom = Math.min(zoom, map.getMaxZoom());
+    const same = zoom === map.getZoom();
+    if (same && map.latLngToContainerPoint(ll).distanceTo(map.getSize().divideBy(2)) < 1) return;   // there already
+    target = [x, z]; targetLL = ll;
     map.once('moveend', () => { targetLL = map.getCenter(); });
+    map.setView(ll, zoom, same ? {} : { animate: true });
+  }
+  // the minimap: there, at the same zoom
+  mini.on('click', async e => {
+    const x = Math.floor(e.latlng.lng), z = Math.floor(-e.latlng.lat);
+    goTo(x, z, toLL(x, z, await heightNow(x, z)), map.getZoom());
   });
 
   function save() {
